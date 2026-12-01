@@ -117,7 +117,9 @@ else
   trap - EXIT
 fi
 
-# 7. MacBox itself.
+# 7. Native Metal bridge and MacBox itself.
+say "building the native Metal bridge"
+sh tools/macos/metal-bridge.sh target/metal "${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
 say "building MacBox"
 cargo build --quiet --release -p gdk-run --target x86_64-pc-windows-gnullvm
 [[ -f macbox.toml ]] || cp macbox.example.toml macbox.toml
@@ -128,7 +130,7 @@ tools/macos/run.sh --version > /dev/null 2>&1 || die "MacBox did not start under
 print
 print -P "%F{green}Setup finished.%f"
 print "To run the synthetic Metal GPU tests:"
-print "  tools/macos/test-wine.sh -p gdk-gpu --lib metal::"
-print "To inspect or run a user-supplied GDK or homebrew executable, configure macbox.toml and run:"
-print "  tools/macos/run.sh config"
-print "  tools/macos/run.sh run --execute <path to executable>"
+print "  tools/macos/test-metal.sh"
+print "To inspect or run a user-supplied GDK or homebrew executable (stored outside this repo):"
+print "  tools/macos/run.sh inspect /path/to/your/gdk-title/title.exe"
+print "  tools/macos/run.sh run --execute /path/to/your/gdk-title/title.exe"

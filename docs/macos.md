@@ -11,34 +11,52 @@ Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
 5. Builds `gdk-run.exe`.
 
-## Building the Native Metal Bridge
+## Running a GDK Executable
+
+`tools/macos/run.sh` defaults to `MACBOX_GPU=metal`, builds `target/metal` automatically if missing or outdated, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:
+
+```bash
+# Default (Series S profile, native Metal)
+tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+
+# Series X profile
+tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
+
+# With user-supplied external DirectStorage BCPack tables
+MACBOX_BCPACK_TABLES=/path/to/your/bcpack_tables.bin \
+  tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+```
+
+To rebuild the native Metal bridge manually:
 
 ```bash
 sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
 ```
 
-This builds:
-- `target/metal/x86_64-unix/macbox_metal.so` — x86_64 macOS dynamic library calling Metal and `libmetalirconverter.dylib`.
-- `target/metal/x86_64-windows/macbox_metal.dll` — Windows PE thunk DLL loaded by `gdk-run.exe` under Wine.
-
-When running with `MACBOX_GPU=metal`, set:
-- `MACBOX_METAL_DLL=Z:\path\to\target\metal\x86_64-windows\macbox_metal.dll`
-- `MACBOX_MSC_LIB=/path/to/libmetalirconverter.dylib`
+This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-windows/macbox_metal.dll`. If you invoke `gdk-run.exe` directly under Wine without `tools/macos/run.sh`, set `MACBOX_GPU=metal`, `WINEDLLPATH=/path/to/target/metal`, `MACBOX_METAL_DLL=Z:\path\to\target\metal\x86_64-windows\macbox_metal.dll`, and `MACBOX_MSC_LIB=/path/to/libmetalirconverter.dylib`.
 
 ## Key Environment Variables
 
 | Variable | Effect |
 |---|---|
-| `MACBOX_GPU=metal` | Use the native Metal backend (default: `d3d12`) |
-| `MACBOX_METAL_STATS=1` | Print per-frame command-buffer, encoder, draw/dispatch, residency, and archive counters |
-| `MACBOX_METAL_STATS=2` | Add Apple Silicon stage-boundary hardware GPU pass timings (`gpu_ms/frame`) |
-| `MACBOX_METAL_STATS=3` | Isolate compute encoders for per-pipeline hot-shader GPU timing (`gpu_hot/frame`) |
+| `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
+| `MACBOX_BCPACK_TABLES=<file>` | Path to user-supplied external BCPack constant tables (for titles using BCPack DirectStorage) |
+| `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
+| `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |
+| `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the default native Metal bilinear spatial upscaler |
+| `MACBOX_OUTPUT=<WxH>` | Initial window size (e.g. `1280x720`) |
+| `MACBOX_PRESENT_PLANE=<n>` | Override presented swapchain plane index (Series S multi-plane defaults to plane `0`) |
+| `MACBOX_PRESENT_COMPOSITE=0\|1` | Force overlay plane compositing off or on (Series S defaults to `1`) |
+| `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
+| `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
-| `MACBOX_BCPACK_TABLES=<file>` | Path to external user-supplied BCPack constant tables |
 | `MACBOX_FAST_MATH=1` | Enable fast-math lowering in `gdk-shader` |
 | `MACBOX_SHADER_CLEAN=1` | Enable IR cleanup passes in `gdk-shader` |
+| `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
+| `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
 ## Controllers

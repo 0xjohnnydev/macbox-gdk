@@ -39,15 +39,9 @@ Use executables you authored or have permission to test. The repository includes
 ./setup.sh
 ```
 
-Installs Rust + `x86_64-pc-windows-gnullvm`, builds patched x86_64 CrossOver Wine with SDL2 controller support, installs `D3DMetal.framework`, and builds `gdk-run.exe`.
+Installs Rust + `x86_64-pc-windows-gnullvm`, builds patched x86_64 CrossOver Wine with SDL2 controller support, installs `D3DMetal.framework` (including `libmetalirconverter.dylib`), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
-### 2. Build the native Metal bridge
-
-```bash
-sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
-```
-
-### 3. Run the test suite
+### 2. Run the test suite
 
 ```bash
 # Host unit tests + static repository compliance check
@@ -58,21 +52,33 @@ cargo xtask policy
 tools/macos/test-metal.sh
 ```
 
-### 4. Inspect or run a user-supplied GDK / homebrew binary
+### 3. Supply and run a GDK / homebrew title
 
-The runtime reports Xbox Series S by default. Pass `--console series-x` to test Xbox Series X.
+Keep all title files, caches, and save data **outside this repository** (the runtime refuses paths inside the source tree).
 
-Configure paths outside this repository in `macbox.toml` (see [macbox.example.toml](macbox.example.toml)):
+A standard unpacked GDK package folder contains the title's PE32+ executable alongside its `MicrosoftGame.Config` and any title DLLs/content files. Pass the macOS path directly to `tools/macos/run.sh` — it automatically enables native Metal (`MACBOX_GPU=metal`), wires up the Metal bridge and Apple Silicon compatibility switches, keeps Wine's prefix/caches outside the repo, and converts POSIX paths to Wine paths:
 
 ```bash
-tools/macos/run.sh config
-tools/macos/run.sh inspect /path/to/your/title.exe
-MACBOX_GPU=metal tools/macos/run.sh run --execute /path/to/your/title.exe
+# Inspect PE imports/metadata without running
+tools/macos/run.sh inspect /path/to/your/gdk-title/your_title.exe
+
+# Run on native Metal (reports Xbox Series S by default; pass --console series-x for Series X)
+tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 ```
 
-With native Metal (`MACBOX_GPU=metal`), FidelityFX upscaling defaults to a clean-room bilinear spatial pass (set `MACBOX_FIDELITYFX_SPATIAL=0` to let a title's own FidelityFX DLLs run instead). This mode disables temporal jitter.
+If a title uses **DirectStorage BCPack** decompression, pass your own external constant-tables file (no proprietary tables ship in this repository):
 
-If a title uses BCPack DirectStorage decompression, supply external format tables via `MACBOX_BCPACK_TABLES=/path/to/external-tables.bin` (no proprietary tables ship in this repository).
+```bash
+MACBOX_BCPACK_TABLES=/path/to/your/bcpack_tables.bin \
+  tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+```
+
+Common optional overrides (see [docs/macos.md](docs/macos.md) for the full list):
+- `--console series-x` — report Xbox Series X instead of the default Series S profile.
+- `MACBOX_GPU=d3d12` — run through Apple's D3DMetal instead of native Metal.
+- `MACBOX_FIDELITYFX_SPATIAL=0` — disable the default native Metal bilinear spatial upscaler (note: spatial mode disables temporal jitter).
+- `MACBOX_OUTPUT=1280x720` or `MACBOX_PRESENT_MAX=1920x1080` — cap window/output size.
+- `MACBOX_CACHE_DIR` / `MACBOX_DATA_DIR` (or `macbox.toml`, see [macbox.example.toml](macbox.example.toml)) — customize shader-cache and save-data folders outside the repo.
 
 ## Documentation
 

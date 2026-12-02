@@ -328,28 +328,44 @@ fn whole_wave_lds(value: Option<&str>) -> Option<Vec<String>> {
 }
 
 /// Whether a size query on a writable image asks for level 0 in every
-/// program (`gdk_shader::emit::Options::uav_size_level0`): only with
-/// `MACBOX_UAV_SIZE_LEVEL0=1`. D3DMetal answers the undefined level DXC
-/// writes with a size of 0 (measured: `uav_size_tests` in `gdk-shader`),
-/// which can invalidate bounds calculations. A list of hashes turns it on for
-/// those programs only ([`uav_size_level0_for`]).
+/// program (`gdk_shader::emit::Options::uav_size_level0`): on by default when
+/// `MACBOX_GPU=metal` (override with `MACBOX_UAV_SIZE_LEVEL0=0`), otherwise
+/// only with `MACBOX_UAV_SIZE_LEVEL0=1`. D3DMetal and the native Metal shader
+/// converter answer the undefined level DXC writes with a size of 0
+/// (measured: `uav_size_tests` in `gdk-shader`), which breaks tiled bounds
+/// calculations. A list of hashes turns it on for those programs only
+/// ([`uav_size_level0_for`]).
 pub(crate) fn uav_size_level0() -> bool {
     uav_size_rule().0
 }
 
-/// Whether the program in `container` gets the level-0 size query: with
-/// `MACBOX_UAV_SIZE_LEVEL0=1`, or when the variable lists its hash (16
-/// digits, as `shader translated` lines print it; several with commas), to
-/// try the change on one program at a time.
+/// Whether the program in `container` gets the level-0 size query: by default
+/// under `MACBOX_GPU=metal`, with `MACBOX_UAV_SIZE_LEVEL0=1`, or when the
+/// variable lists its hash (16 digits, as `shader translated` lines print it;
+/// several with commas), to try the change on one program at a time.
 pub(crate) fn uav_size_level0_for(container: &[u8]) -> bool {
     let (all, only) = uav_size_rule();
     *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
 }
 
+fn metal_default() -> bool {
+    #[cfg(windows)]
+    {
+        crate::metal::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn uav_size_rule() -> &'static (bool, Vec<String>) {
     static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
     RULE.get_or_init(|| {
-        let rule = uav_size(std::env::var("MACBOX_UAV_SIZE_LEVEL0").ok().as_deref());
+        let rule = uav_size_with_default(
+            std::env::var("MACBOX_UAV_SIZE_LEVEL0").ok().as_deref(),
+            metal_default(),
+        );
         if rule.0 {
             tracing::info!("MACBOX_UAV_SIZE_LEVEL0=1: size queries on writable images ask for level 0");
         } else if !rule.1.is_empty() {
@@ -362,12 +378,19 @@ fn uav_size_rule() -> &'static (bool, Vec<String>) {
     })
 }
 
-/// `MACBOX_UAV_SIZE_LEVEL0`'s rule: `1` is every program; a list of
-/// 16-digit shader hashes is those programs; anything else is off.
-fn uav_size(value: Option<&str>) -> (bool, Vec<String>) {
-    let value = value.unwrap_or_default().trim();
+/// `MACBOX_UAV_SIZE_LEVEL0`'s rule: `None` follows `default_on` (`true` on
+/// native Metal); `1` is every program; a list of 16-digit shader hashes is
+/// those programs; `0` or anything else is off.
+fn uav_size_with_default(value: Option<&str>, default_on: bool) -> (bool, Vec<String>) {
+    let Some(raw) = value else {
+        return (default_on, Vec::new());
+    };
+    let value = raw.trim();
     if value == "1" {
         return (true, Vec::new());
+    }
+    if value.is_empty() || value == "0" {
+        return (false, Vec::new());
     }
     let hashes: Vec<String> = value.split(',').map(|h| h.trim().to_ascii_lowercase()).collect();
     if hashes.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -375,6 +398,11 @@ fn uav_size(value: Option<&str>) -> (bool, Vec<String>) {
     } else {
         (false, Vec::new())
     }
+}
+
+#[cfg(test)]
+fn uav_size(value: Option<&str>) -> (bool, Vec<String>) {
+    uav_size_with_default(value, false)
 }
 
 /// Whether a console wave64 program whose hand-overs across the halves
@@ -585,14 +613,17 @@ pub(crate) fn bvh_miss() -> bool {
 
 /// Whether a vector buffer load through a descriptor a program builds
 /// around its own constant table reads the table
-/// (`gdk_shader::emit::Options::code_table_loads`):
-/// `MACBOX_CODE_TABLE_LOADS=1`, from upstream/macOS Metal port
-/// . Off by default: such a load is a missing value, as before.
-/// There it left the display LUT one value and the world flat grey.
+/// (`gdk_shader::emit::Options::code_table_loads`): on by default when
+/// `MACBOX_GPU=metal` (override with `MACBOX_CODE_TABLE_LOADS=0`), otherwise
+/// only with `MACBOX_CODE_TABLE_LOADS=1`. Without it, such a load is a
+/// missing value (e.g. a display LUT of one value).
 pub(crate) fn code_table_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("MACBOX_CODE_TABLE_LOADS").is_ok_and(|v| v.trim() == "1");
+        let on = setting(
+            std::env::var("MACBOX_CODE_TABLE_LOADS").ok().as_deref(),
+            metal_default(),
+        );
         if on {
             tracing::info!("MACBOX_CODE_TABLE_LOADS=1: buffer loads through a descriptor around the code's constant table read the table");
         }
@@ -2042,9 +2073,17 @@ pub(crate) mod tests {
         assert_eq!(uav_size(Some("1")), (true, vec![]));
         assert_eq!(uav_size(Some("yes")), (false, vec![]));
         let two = vec!["0123456789abcdef".to_owned(), "fedcba9876543210".to_owned()];
-        assert_eq!(uav_size(Some("0123456789ABCDEF, fedcba9876543210")), (false, two));
+        assert_eq!(uav_size(Some("0123456789ABCDEF, fedcba9876543210")), (false, two.clone()));
         // A list with a wrong entry is no list: nothing is turned on.
         assert_eq!(uav_size(Some("0123456789abcdef,1")), (false, vec![]));
+        // Native Metal defaults to all programs when unset, while allowing explicit opt-out or hash lists.
+        assert_eq!(super::uav_size_with_default(None, true), (true, vec![]));
+        assert_eq!(super::uav_size_with_default(Some("0"), true), (false, vec![]));
+        assert_eq!(super::uav_size_with_default(Some(""), true), (false, vec![]));
+        assert_eq!(
+            super::uav_size_with_default(Some("0123456789ABCDEF, fedcba9876543210"), true),
+            (false, two)
+        );
     }
 
     #[test]

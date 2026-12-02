@@ -22,11 +22,14 @@ so="$out/x86_64-unix/macbox_metal.so"
 dll="$out/x86_64-windows/macbox_metal.dll"
 so_tmp="$so.tmp.$$"
 dll_tmp="$dll.tmp.$$"
-trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
+gif_dir=$(mktemp -d "$out/loading-gif.XXXXXXXX")
+gif_header="$gif_dir/loading-gif.h"
+sh "$(dirname "$0")/loading-gif.sh" > "$gif_header"
+trap 'rm -f "$so_tmp" "$dll_tmp" "$gif_header"; rmdir "$gif_dir"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
+    -I "$gif_dir" -x objective-c - -framework ImageIO -framework CoreGraphics -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
 // gdk-run.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -734,7 +737,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, loading_pipeline, fps_hud_pipeline;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1022,12 +1025,20 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
     overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    const char *loading_path = getenv("MACBOX_METAL_LOADING_GIF");
+    if (loading_path && loading_path[0] == '/') {
+        d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        loading_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    }
     // Live FPS HUD overlay (drawn on top of game & UI overlay).
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
+
+#include "loading-gif.h"
 
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
 // clear to a colour that moves with the frame number when it is 0. The
@@ -1081,7 +1092,8 @@ static NTSTATUS present(void *p)
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderPipelineState> pipeline = src ? make_present_pipeline() : nil;
-        if (!pipeline && fps_overlay_enabled()) make_present_pipeline();
+        id<MTLTexture> loading = loading_frame(start);
+        if (!pipeline && (fps_overlay_enabled() || loading)) make_present_pipeline();
         if (pipeline) {
             if (letterboxed) {
                 pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1119,6 +1131,7 @@ static NTSTATUS present(void *p)
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }
+        draw_loading(encoder, loading_pipeline, loading, vp);
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
             fill_fps_hud(&hud, (float)vp.width, (float)vp.height);

@@ -6,11 +6,12 @@ Then measure the change on the same machine and workload as the baseline.
 ## Start with GPU-produced indirect work
 
 The existing tests check clamped indirect compute and draw separately using
-CPU-initialized arguments. Add a synthetic case in which a compute shader
-writes the argument records and count buffer, an indirect compute dispatch
-writes a visibility buffer, and a draw consumes that buffer. Submit the full
-sequence on one queue and read back only after completion. This exercises the
-ordering that allows GPU-written data to stay resident between passes.
+CPU-initialized arguments in [the Metal fixtures](../crates/gdk-gpu/src/metal/tests.rs).
+Add a synthetic case using [`Stream`](../crates/gdk-gpu/src/metal/stream.rs).
+Use `dispatch` to generate the records and count buffer, `indirect` to write
+visibility, and `draw` to consume that visibility. Submit the full sequence
+on one queue and read back after completion. This checks ordering while the
+arguments and visibility stay resident on the GPU.
 
 - Use small integer inputs and an integer target for an exact CPU reference.
   Initialize the buffers, target, and guard regions to recognizable sentinels.
@@ -25,19 +26,38 @@ ordering that allows GPU-written data to stay resident between passes.
 
 ## Benchmark resource-management changes separately
 
-| Candidate | Synthetic workload | What to check |
-| --- | --- | --- |
-| Prepare and publish a small set of referenced descriptor slots | Keep a large heap resident and change a sparse set of slots per frame. Run a second case with dense edits and a third with a remap at the same address. Measure against existing MacBox descriptor synchronization with published state and preparation settings recorded. | Match the entire output across generations. Include bindings with indices selected on the GPU. Use ordinary synchronization when the complete set of referenced views cannot be established. Count slots examined and published, recording time, and submission time. |
-| Bind a proven shared buffer range directly | Reuse CPU-written constant and argument blocks on a ring. Compare MacBox’s current shared-backing and segment-resolution path with reusing a resolved view across submissions. Include partial writes, remaps at the same address, GPU-written overlaps, and reuse on another queue. | Verify the view against backing identity, range, mapping generation, and fence retirement on reuse. Match the bytes consumed by the GPU. Count resolution lookups, CPU copy bytes, staging allocations, and waits. |
-| Reuse bounded staging for linear mip uploads | Repeatedly upload the same small set of textures with a mix of one-mip updates and full-chain updates. Compare existing pooled staging, a fresh-allocation control, and queue-scoped reuse with a byte cap. Include two queues and an allocation above the cap. | Match every mip and guard byte. Verify that staging ranges stay live through GPU retirement. Count allocations, uploaded bytes, and peak retained staging bytes. |
+### Prepare a bounded descriptor set during recording
 
-Bismarck's isolated controls motivate these candidates. They check complete
-producer and consumer outputs and retain published view identities through
-submission. In its linear upload control, the allocation count dropped from
-16 to 1 against a fresh-allocation baseline while texel and guard bytes
-matched. MacBox already pools uploads and batches descriptor synchronization.
-Use its current implementation as the baseline before attributing any gain
-from queue-scoped reuse, shared-range reuse, or narrower publication.
+Use the existing slot-key check in the [Metal descriptor heap](../crates/gdk-gpu/src/descriptor/metal.rs).
+For commands whose complete descriptor set can be proven, deduplicate the
+referenced slots during recording and retain their keys. Recheck those keys
+at submission and pass changed slots to `sync_indices`. Use `sync_ranges`
+for draws with unresolved GPU-selected descriptors. Test sparse edits, dense
+edits, view replacement, and backing remaps at the same address. Compare
+full output, slots examined and mirrored, and recording and submit time.
+
+### Retain and revalidate resolved shared ranges
+
+In [stream resolution](../crates/gdk-gpu/src/metal/stream.rs), measure reuse
+of a resolved constant or argument range between submissions of the same
+stream. Build on the wrapping stamps and invalidation already used by
+[`WrapCacheGuard`](../crates/gdk-gpu/src/metal/memory.rs). Require a matching
+backing, covered range, and live mapping generation under the mapping guard.
+Retain the backing until the queue retires its last use. Resolve again on a
+miss or remap. A synthetic ring should exercise partial writes, reuse after
+retirement, GPU-written overlaps, and submission on two queues. Compare the
+bytes consumed by shaders, address lookups, staging bytes, and waits.
+
+### Compare queue-scoped staging with the global upload pool
+
+Start with [`StagingChunk` and `StagingBatch`](../crates/gdk-gpu/src/metal/texture.rs).
+Measure borrowing one bounded staging allocation for small linear mip uploads
+and returning it on retirement through the existing
+[queue-owned staging lifetime](../crates/gdk-gpu/src/metal/queue.rs).
+Compare the current global pool with queue-scoped reuse under one-mip and
+full-chain updates. Include two queues, overlapping retirements, and uploads
+above the cap. Match every mip and guard byte and report allocation count,
+transfer bytes, and peak retained staging memory.
 
 ## Report the baseline and candidate together
 

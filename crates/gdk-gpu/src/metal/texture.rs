@@ -29,6 +29,9 @@ use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
 
+mod mip_drop;
+mod mip_drop_copy;
+
 /// `D3D12_RESOURCE_FLAGS` the texture's uses come from.
 const RENDER_TARGET: u32 = 1;
 const DEPTH_FLAG: u32 = 2;
@@ -84,6 +87,8 @@ pub(crate) struct MetalTexture {
     /// Depth of a 3D texture, else array slices.
     pub(crate) depth_or_layers: u32,
     pub(crate) mips: u32,
+    host_mip_base: u32,
+    omitted_copy: Mutex<Option<Arc<MetalTexture>>>,
     pub(crate) samples: u32,
     /// The GPU writes it (render target, depth, unordered access): never
     /// uploaded from title memory.
@@ -397,8 +402,10 @@ pub(crate) fn debug_stats() -> String {
     }
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let mip_dropped = mip_drop::TRIMMED.load(Ordering::Relaxed);
+    let mip_copy_backings = mip_drop_copy::ALLOCATED.load(Ordering::Relaxed);
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} mip_dropped={mip_dropped} mip_copy_backings={mip_copy_backings}",
         t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
     )
 }
@@ -1030,6 +1037,15 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
 fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
+    make_with_leading_mips(memory, desc, more, None)
+}
+
+fn make_with_leading_mips(
+    memory: usize,
+    desc: &ResourceDesc,
+    more: u64,
+    leading_mips: Option<u32>,
+) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
@@ -1076,9 +1092,16 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         usage &= !2;
     }
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
-    let mips = crate::resource::mip_count(desc);
+    let mips = leading_mips.unwrap_or_else(|| crate::resource::mip_count(desc));
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
     let slices = if desc.dimension == TEXTURE_3D { 1 } else { layers };
+    let host_mip_base = if leading_mips.is_none() && kind == kind::TWO && samples == 1 && !target
+        && layout.is_some() && format::compressed(format)
+    {
+        mip_drop::select(mip_drop::configured(), desc.width, desc.height, mips)
+    } else {
+        0
+    };
     let spans = layout.as_ref().map(|l| subresource_spans(l, slices, mips)).unwrap_or_default();
     let est_bytes = spans
         .iter()
@@ -1096,17 +1119,20 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     let made = m.texture(TextureArgs {
         kind,
         format,
-        width: desc.width,
-        height: u64::from(desc.height.max(1)),
+        width: (desc.width >> host_mip_base).max(1),
+        height: u64::from((desc.height >> host_mip_base).max(1)),
         depth: u64::from(depth),
         layers: u64::from(layers),
-        levels: u64::from(mips),
+        levels: u64::from(mips - host_mip_base),
         samples: u64::from(samples),
         usage,
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
         ..Default::default()
     })?;
+    if host_mip_base != 0 {
+        mip_drop::TRIMMED.fetch_add(1, Ordering::Relaxed);
+    }
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -1117,6 +1143,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         height: desc.height.max(1),
         depth_or_layers: if desc.dimension == TEXTURE_3D { depth } else { layers },
         mips,
+        host_mip_base,
+        omitted_copy: Mutex::new(None),
         samples,
         target,
         gpu_written: AtomicBool::new(target),
@@ -1438,12 +1466,22 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
 }
 
 impl MetalTexture {
+    pub(crate) fn host_mip(&self, logical: u32) -> Option<u32> {
+        logical.checked_sub(self.host_mip_base)
+    }
+
+    pub(crate) fn sampling_mip(&self, logical: u32) -> u32 {
+        logical.max(self.host_mip_base)
+    }
+
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
     /// levels `[level, level + levels)` and slices `[slice, slice + slices)`,
     /// with optional channel `swizzle` (0: identity); the texture itself when
     /// that is all of it in its own format with identity swizzle.
     pub(crate) fn view(&self, key: ViewKey) -> Option<Object> {
         let (format, kind, level, levels, slice, slices, swizzle) = key;
+        let (level, levels) = mip_drop::view(self.host_mip_base, level, levels);
+        let key = (format, kind, level, levels, slice, slices, swizzle);
         // Metal stops the process on a view it does not make.
         if !format::view_compatible(self.format, format) {
             return None;
@@ -1452,7 +1490,7 @@ impl MetalTexture {
         if format == self.format
             && kind == self.kind
             && level == 0
-            && levels == self.mips
+            && levels == self.mips - self.host_mip_base
             && slice == 0
             && slices == full_slices
             && swizzle == 0
@@ -1526,6 +1564,8 @@ impl MetalTexture {
                         height: self.height,
                         depth_or_layers: self.depth_or_layers,
                         mips: self.mips,
+                        host_mip_base: 0,
+                        omitted_copy: Mutex::new(None),
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
@@ -1833,7 +1873,7 @@ impl MetalTexture {
             }
             let min_mip = {
                 let v = self.min_viewed_mip.load(Ordering::Acquire);
-                if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
+                self.sampling_mip(if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) })
             };
             // On re-uploads, hash each touched 64 KiB page slice into an L1-hot
             // scratch page first so false-dirty, shared-page and unchanged
@@ -1957,7 +1997,9 @@ impl MetalTexture {
                 return;
             }
             for sub in 0..sub_count {
-                plan.push((sub, None));
+                if self.host_mip(sub as u32 % mips).is_some() {
+                    plan.push((sub, None));
+                }
             }
         }
         if plan.is_empty() {
@@ -2003,6 +2045,7 @@ impl MetalTexture {
             let mut failed_subs: Vec<usize> = Vec::new();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
+                let Some(host_mip) = self.host_mip(mip) else { continue };
                 let info = &layout.mips[mip as usize];
                 let row = u64::from(info.width) * u64::from(element);
                 let rows_total = u64::from(info.height);
@@ -2039,7 +2082,7 @@ impl MetalTexture {
                             row,
                             image: band_bytes as u64,
                             tex: self.handle,
-                            mip,
+                            mip: host_mip,
                             slice,
                             origin: [0, y_px, 0],
                             size: [mip_w, h_px, 1],
@@ -2099,7 +2142,7 @@ impl MetalTexture {
                     row,
                     image,
                     tex: self.handle,
-                    mip,
+                    mip: host_mip,
                     slice,
                     origin: [0; 3],
                     size: [mip_w, mip_h, depth],
@@ -2218,3 +2261,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mip_drop_control;

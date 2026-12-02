@@ -1448,7 +1448,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         };
         let clamp = f32::from_bits(raw);
         if clamp.is_finite() && clamp > 0.0 {
-            (clamp - level as f32).max(0.0).to_bits()
+            (clamp - t.sampling_mip(level) as f32).max(0.0).to_bits()
         } else {
             0
         }

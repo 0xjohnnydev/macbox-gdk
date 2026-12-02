@@ -39,6 +39,10 @@ use crate::queue::Written;
 use gdk_shader::emit::root::{ParamKind, Visibility};
 use gdk_shader::native::RootType;
 
+mod copy_texture;
+#[cfg(test)]
+mod mip_drop_copy_tests;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -2746,16 +2750,6 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
 
 /// Resolves and unordered clears: dropped for now, counted.
 
-/// A copy location's Metal texture, with the level and slice of
-/// subresource `index` and the title's format; none for a stencil plane.
-fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
-    let (_, desc) = crate::resource::texture_memory(resource)?;
-    let t = crate::metal::texture::texture(resource)?;
-    let (mips, layers) = (t.mips.max(1), if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) });
-    let (level, slice, plane) = (index % mips, index / mips % layers, index / mips / layers);
-    (plane == 0).then_some((t, level, slice, desc.format))
-}
-
 /// A level's size in texels (and depth, for a 3D texture).
 fn level_size(t: &MetalTexture, level: u32) -> [u32; 3] {
     let depth = if t.kind == 7 { (t.depth_or_layers >> level).max(1) } else { 1 };
@@ -2812,14 +2806,19 @@ impl Recording {
         source_box: Option<[u32; 6]>,
         bracket: bool,
     ) -> bool {
+        use copy_texture::CopyTexture;
+
         self.flush_clears_for(src.resource);
         self.flush_clears_for(dst.resource);
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
-                let (Some((from, level, slice, from_format)), Some((to, to_level, to_slice, to_format))) =
-                    (texture_at(src.resource, src.footprint.offset as u32), texture_at(dst.resource, dst.footprint.offset as u32))
+                let (
+                    Some(CopyTexture { texture: from, level, host_level: host_from_level, slice, format: from_format, .. }),
+                    Some(CopyTexture { texture: to, level: to_level, host_level: host_to_level, slice: to_slice, format: to_format, omitted }),
+                ) = (CopyTexture::resolve(src.resource, src.footprint.offset as u32),
+                     CopyTexture::resolve(dst.resource, dst.footprint.offset as u32))
                 else {
                     return false;
                 };
@@ -2875,11 +2874,14 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    if omitted {
+                        self.fresh(&to);
+                    }
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
+                    s.download(from.handle, host_from_level, slice, origin, src_size, buf.handle, 0, row, image);
                     s.barrier();
-                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
+                    s.upload(buf.handle, 0, row, image, to.handle, host_to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
@@ -2914,13 +2916,16 @@ impl Recording {
                 };
                 self.end_pass();
                 self.fresh(&from);
+                if omitted {
+                    self.fresh(&to);
+                }
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
                 if bracket {
                     s.barrier();
                 }
-                s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
+                s.copy_texture((source, host_from_level, slice), origin, size, (to.handle, host_to_level, to_slice), at);
                 if bracket {
                     s.barrier();
                 }
@@ -2930,7 +2935,9 @@ impl Recording {
                 true
             }
             (true, false) => {
-                let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                let Some(CopyTexture { texture: to, level, host_level, slice, omitted, .. }) =
+                    CopyTexture::resolve(dst.resource, dst.footprint.offset as u32)
+                else { return false };
                 let f = &src.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
@@ -2945,9 +2952,12 @@ impl Recording {
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
+                    if omitted {
+                        self.fresh(&to);
+                    }
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
+                    s.upload(place.handle, place.offset, pitch, image, to.handle, host_level, slice, at, size);
                     s.fix_place(0, 1, base as u64 + offset, bytes);
                     s.barrier();
                 } else {
@@ -2956,9 +2966,12 @@ impl Recording {
                         return false;
                     };
                     self.end_pass();
+                    if omitted {
+                        self.fresh(&to);
+                    }
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
+                    s.upload(buf.handle, 0, pitch, image, to.handle, host_level, slice, at, size);
                     s.barrier();
                     self.current.buffer_uploads.push(BufferUpload {
                         src_va: base as u64 + offset,
@@ -2972,7 +2985,9 @@ impl Recording {
                 true
             }
             (false, true) => {
-                let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                let Some(CopyTexture { texture: from, level, host_level, slice, .. }) =
+                    CopyTexture::resolve(src.resource, src.footprint.offset as u32)
+                else { return false };
                 let f = &dst.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(dst.resource) else { return false };
                 let whole = level_size(&from, level);
@@ -2990,7 +3005,7 @@ impl Recording {
                     self.fresh(&from);
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, size, place.handle, place.offset, pitch, image);
+                    s.download(from.handle, host_level, slice, origin, size, place.handle, place.offset, pitch, image);
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
@@ -3003,7 +3018,7 @@ impl Recording {
                     self.fresh(&from);
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, size, buf.handle, 0, pitch, image);
+                    s.download(from.handle, host_level, slice, origin, size, buf.handle, 0, pitch, image);
                     s.barrier();
                     self.current.buffer_downloads.push(BufferDownload {
                         dst_va: base as u64 + offset,

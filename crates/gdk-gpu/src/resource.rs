@@ -3053,6 +3053,11 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    test_texture_with_mips(width, height, format, layout, 1)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_with_mips(width: u64, height: u32, format: u32, layout: u32, mip_levels: u16) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3066,7 +3071,7 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         width,
         height,
         depth_or_array_size: 1,
-        mip_levels: 1,
+        mip_levels,
         format,
         sample_count: 1,
         sample_quality: 0,

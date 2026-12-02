@@ -85,9 +85,13 @@ fn mode() -> u8 {
     }
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = rule(std::env::var("MACBOX_NMT_TEX").ok().as_deref());
+        let var = std::env::var("MACBOX_NMT_TEX").ok();
+        let mode = rule(var.as_deref());
         #[cfg(windows)]
-        gdk_formats::texture::set_microtiles(mode & MICRO != 0);
+        {
+            let default_micro = !cfg!(test) && crate::metal::on() && var.is_none();
+            gdk_formats::texture::set_microtiles((mode & MICRO != 0) || default_micro);
+        }
         if mode != 0 {
             tracing::info!(
                 mode = %name(mode),

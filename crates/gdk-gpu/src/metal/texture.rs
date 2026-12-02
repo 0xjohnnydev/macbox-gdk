@@ -167,9 +167,18 @@ impl Drop for MetalTexture {
 
 /// Textures by memory key and, for compressed ones, the format class: the
 /// title reads one memory in block formats Metal makes no views between.
-static TEXTURES: RwLock<Option<HashMap<(MemoryKey, u64), Arc<MetalTexture>>>> = RwLock::new(None);
+/// Sharded by 64 KiB base address so parallel heap-sync workers avoid
+/// bouncing a single `RwLock` cache line.
+const TEXTURE_SHARDS: usize = 64;
+type TextureShardMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>>;
+static TEXTURES: [RwLock<Option<TextureShardMap>>; TEXTURE_SHARDS] = [const { RwLock::new(None) }; TEXTURE_SHARDS];
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
+
+#[inline]
+fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureShardMap>> {
+    &TEXTURES[(memory >> 16) & (TEXTURE_SHARDS - 1)]
+}
 
 /// Evicts non-target `MetalTexture`s at `memory` from `TEXTURES` when no live
 /// title `Resource` or placed texture remains at that address. Any live
@@ -187,7 +196,7 @@ pub(crate) fn forget_at(memory: u64) {
     let mut kept = Vec::new();
     let mut evicted = Vec::new();
     {
-        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = texture_shard(memory as usize).write().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = map.as_mut() {
             for k in keys {
                 if m.get(&k).is_some_and(|t| t.target) {
@@ -230,17 +239,19 @@ pub(crate) fn evict_unused(frame: u64) {
         (uh, uh / 2, th, th.saturating_add(2 << 30))
     };
     let (live_b, unused_b, mut cands) = {
-        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-        let Some(m) = map.as_ref() else { return };
         let (mut lb, mut ub) = (0u64, 0u64);
-        for t in m.values() {
-            if t.target {
-                continue;
-            }
-            if t.live_slots.load(Ordering::Acquire) > 0 {
-                lb += t.est_bytes;
-            } else {
-                ub += t.est_bytes;
+        for shard in &TEXTURES {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = map.as_ref() else { continue };
+            for t in m.values() {
+                if t.target {
+                    continue;
+                }
+                if t.live_slots.load(Ordering::Acquire) > 0 {
+                    lb += t.est_bytes;
+                } else {
+                    ub += t.est_bytes;
+                }
             }
         }
         let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
@@ -249,13 +260,17 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        for (&k, t) in m {
-            if t.target || t.live_slots.load(Ordering::Acquire) > 0 {
-                continue;
-            }
-            let lu = t.last_used.load(Ordering::Relaxed);
-            if frame.saturating_sub(lu) >= min_age {
-                cands.push((lu, k, t.memory, t.est_bytes));
+        for shard in &TEXTURES {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = map.as_ref() else { continue };
+            for (&k, t) in m {
+                if t.target || t.live_slots.load(Ordering::Acquire) > 0 {
+                    continue;
+                }
+                let lu = t.last_used.load(Ordering::Relaxed);
+                if frame.saturating_sub(lu) >= min_age {
+                    cands.push((lu, k, t.memory, t.est_bytes));
+                }
             }
         }
         (lb, ub, cands)
@@ -271,28 +286,40 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
-        {
-            let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
+        for (_, k, mem, sz) in cands {
+            if to_evict.len() >= max_evict
+                || rem_unused <= unused_floor
+                || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
+            {
+                break;
+            }
+            rem_unused = rem_unused.saturating_sub(sz);
+            to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
+        }
+        to_evict.sort_unstable_by_key(|&(s, _, _)| s);
+        let mut i = 0;
+        while i < to_evict.len() {
+            let s = to_evict[i].0;
+            let mut j = i + 1;
+            while j < to_evict.len() && to_evict[j].0 == s {
+                j += 1;
+            }
+            let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
-                for (_, k, mem, sz) in cands {
-                    if evicted.len() >= max_evict
-                        || rem_unused <= unused_floor
-                        || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
-                    {
-                        break;
-                    }
+                for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
                         !t.target
                             && t.live_slots.load(Ordering::Acquire) == 0
                             && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
                     });
                     if ok && let Some(t) = m.remove(&k) {
-                        rem_unused = rem_unused.saturating_sub(sz);
                         by_remove.push((mem, k));
                         evicted.push(t);
                     }
                 }
             }
+            i = j;
         }
         if !by_remove.is_empty() {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -313,10 +340,6 @@ pub(crate) fn evict_unused(frame: u64) {
 
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
-    let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-    let Some(m) = map.as_ref() else {
-        return "tex=empty".into();
-    };
     let (mut t_cnt, mut t_b) = (0u64, 0u64);
     let (mut l_cnt, mut l_b) = (0u64, 0u64);
     let (mut u_cnt, mut u_b) = (0u64, 0u64);
@@ -325,63 +348,67 @@ pub(crate) fn debug_stats() -> String {
     let (mut un_cnt, mut un_b) = (0u64, 0u64);
     let (mut uploaded_b, mut h0_b, mut unmap_b, mut zero_sub_b, mut unwrapped_z_b, mut trim_save_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut live_ranges: Vec<(usize, usize)> = Vec::new();
-    for t in m.values() {
-        if t.target {
-            t_cnt += 1;
-            t_b += t.est_bytes;
-            continue;
-        }
-        let is_live = t.live_slots.load(Ordering::Relaxed) > 0;
-        if is_live {
-            l_cnt += 1;
-            l_b += t.est_bytes;
-            live_ranges.push((t.memory, t.memory.saturating_add(t.est_bytes as usize)));
-        } else {
-            u_cnt += 1;
-            u_b += t.est_bytes;
-        }
-        let tried = t.tried.load(Ordering::Relaxed);
-        if !tried {
-            un_cnt += 1;
-            un_b += t.est_bytes;
-        } else if let Ok(st) = t.state.try_lock() {
-            if st.hashes.iter().all(|&h| h <= 1) {
-                z_cnt += 1;
-                z_b += t.est_bytes;
+    for shard in &TEXTURES {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_ref() else { continue };
+        for t in m.values() {
+            if t.target {
+                t_cnt += 1;
+                t_b += t.est_bytes;
+                continue;
             }
+            let is_live = t.live_slots.load(Ordering::Relaxed) > 0;
             if is_live {
-                let mut first_active = u32::MAX;
-                let mips = t.mips.max(1);
-                for (sub, &(a, b)) in t.spans.iter().enumerate() {
-                    let sz = b.saturating_sub(a) as u64;
-                    let h = st.hashes.get(sub).copied().unwrap_or(0);
-                    if h > 1 {
-                        uploaded_b += sz;
-                        first_active = first_active.min(sub as u32 % mips);
-                    } else if h == 0 {
-                        h0_b += sz;
-                    } else if all_pages_unmapped(&st.unmapped, t.memory + a, t.memory + b) {
-                        unmap_b += sz;
-                    } else {
-                        zero_sub_b += sz;
-                        if super::memory::range_unwrapped(t.memory + a, t.memory + b) {
-                            unwrapped_z_b += sz;
+                l_cnt += 1;
+                l_b += t.est_bytes;
+                live_ranges.push((t.memory, t.memory.saturating_add(t.est_bytes as usize)));
+            } else {
+                u_cnt += 1;
+                u_b += t.est_bytes;
+            }
+            let tried = t.tried.load(Ordering::Relaxed);
+            if !tried {
+                un_cnt += 1;
+                un_b += t.est_bytes;
+            } else if let Ok(st) = t.state.try_lock() {
+                if st.hashes.iter().all(|&h| h <= 1) {
+                    z_cnt += 1;
+                    z_b += t.est_bytes;
+                }
+                if is_live {
+                    let mut first_active = u32::MAX;
+                    let mips = t.mips.max(1);
+                    for (sub, &(a, b)) in t.spans.iter().enumerate() {
+                        let sz = b.saturating_sub(a) as u64;
+                        let h = st.hashes.get(sub).copied().unwrap_or(0);
+                        if h > 1 {
+                            uploaded_b += sz;
+                            first_active = first_active.min(sub as u32 % mips);
+                        } else if h == 0 {
+                            h0_b += sz;
+                        } else if all_pages_unmapped(&st.unmapped, t.memory + a, t.memory + b) {
+                            unmap_b += sz;
+                        } else {
+                            zero_sub_b += sz;
+                            if super::memory::range_unwrapped(t.memory + a, t.memory + b) {
+                                unwrapped_z_b += sz;
+                            }
                         }
                     }
-                }
-                if first_active > 0 && first_active < mips {
-                    let shift = (first_active * 2).min(30);
-                    let need = (t.est_bytes >> shift).max(4096);
-                    trim_save_b += t.est_bytes.saturating_sub(need);
+                    if first_active > 0 && first_active < mips {
+                        let shift = (first_active * 2).min(30);
+                        let need = (t.est_bytes >> shift).max(4096);
+                        trim_save_b += t.est_bytes.saturating_sub(need);
+                    }
                 }
             }
-        }
-        let mv = t.min_viewed_mip.load(Ordering::Relaxed);
-        if mv > 0 && mv < u8::MAX && u32::from(mv) < t.mips {
-            mm_cnt += 1;
-            mm_full += t.est_bytes;
-            let shift = (u32::from(mv) * 2).min(30);
-            mm_need += (t.est_bytes >> shift).max(4096);
+            let mv = t.min_viewed_mip.load(Ordering::Relaxed);
+            if mv > 0 && mv < u8::MAX && u32::from(mv) < t.mips {
+                mm_cnt += 1;
+                mm_full += t.est_bytes;
+                let shift = (u32::from(mv) * 2).min(30);
+                mm_need += (t.est_bytes >> shift).max(4096);
+            }
         }
     }
     live_ranges.sort_unstable_by_key(|&(s, _)| s);
@@ -423,6 +450,9 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
         return;
     }
     let lvl = level.min(255) as u8;
+    if t.min_viewed_mip.load(Ordering::Relaxed) <= lvl {
+        return;
+    }
     let prev = t.min_viewed_mip.fetch_min(lvl, Ordering::AcqRel);
     if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
         t.needs_mip_upload.store(true, Ordering::Release);
@@ -441,7 +471,7 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
             t.last_used.store(f, Ordering::Relaxed);
         }
         t.live_slots.fetch_add(1, Ordering::Relaxed);
-        if !t.listed.swap(true, Ordering::Relaxed) {
+        if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::Relaxed) {
             VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
         }
         if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
@@ -541,6 +571,10 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
         }
         let mut pending: Vec<PendingTracked> = Vec::with_capacity(todo.len());
         let t_trk = (timed && record_stats).then(std::time::Instant::now);
+        // Filter eligible textures and batch-attach write-watch trackers for all
+        // newly-seen ones (`tracked_state == 0`) in one `GUARDS.write()` hold.
+        let mut eligible: Vec<(Arc<MetalTexture>, usize, usize, bool, bool)> = Vec::with_capacity(todo.len());
+        let mut need_track_idx: Vec<usize> = Vec::new();
         for t in todo {
             if t.target || t.gpu_written.load(Ordering::Relaxed) {
                 continue;
@@ -561,6 +595,59 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             }
             let tried = t.tried.load(Ordering::Relaxed);
             let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
+            if t.tracked_state.load(Ordering::Acquire) == 0 {
+                need_track_idx.push(eligible.len());
+            }
+            eligible.push((t, memory, len, tried, mip_needed));
+        }
+        if need_track_idx.len() >= 2 {
+            let reqs: Vec<(usize, usize, bool)> = need_track_idx
+                .iter()
+                .map(|&idx| (eligible[idx].1, eligible[idx].2, true))
+                .collect();
+            let made_list = crate::watch::track_many(&reqs);
+            let mut surplus: Vec<crate::watch::Tracked> = Vec::new();
+            let mut attached = 0u64;
+            for (idx, made) in need_track_idx.into_iter().zip(made_list) {
+                let (ref t, memory, len, _, _) = eligible[idx];
+                let end = memory + len;
+                let made = match made {
+                    Some(tr) if tr.untracked(memory, end).is_empty() => Some(tr),
+                    Some(tr) => {
+                        surplus.push(tr);
+                        None
+                    }
+                    None => None,
+                };
+                let mut g = t.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                if t.tracked_state.load(Ordering::Relaxed) != 0 {
+                    drop(g);
+                    if let Some(tr) = made {
+                        surplus.push(tr);
+                    }
+                    continue;
+                }
+                match made {
+                    Some(tr) => {
+                        t.tracked_bit.store(tr.bit().unwrap_or(u32::MAX), Ordering::Relaxed);
+                        *g = Some(tr);
+                        t.tracked_state.store(1, Ordering::Release);
+                        attached += 1;
+                    }
+                    None => {
+                        t.tracked_bit.store(u32::MAX, Ordering::Relaxed);
+                        t.tracked_state.store(2, Ordering::Release);
+                    }
+                }
+            }
+            if !surplus.is_empty() {
+                crate::watch::Tracked::drop_many(surplus);
+            }
+            if timed && record_stats && attached > 0 {
+                UP_TRACK_N.fetch_add(attached, Ordering::Relaxed);
+            }
+        }
+        for (t, memory, len, tried, mip_needed) in eligible {
             let was_unattached = t.tracked_state.load(Ordering::Relaxed) == 0;
             if t.ensure_tracked() {
                 if timed && record_stats && was_unattached {
@@ -812,15 +899,22 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         Vec::new()
     } else if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
-        // LPT greedy bin-packing by estimated pixel count so large streamed
-        // textures balance across workers instead of stacking on one core.
+        // LPT greedy bin-packing by estimated dirty bytes so large new streams
+        // and multi-page updates balance evenly across workers (instead of
+        // letting large false-dirty textures skew bucket loads).
         let mut order: Vec<(usize, u64)> = work
             .iter()
             .enumerate()
             .map(|(i, dw)| {
-                let w = u64::from(dw.tex.width.max(1))
-                    * u64::from(dw.tex.height.max(1))
-                    * u64::from(dw.tex.depth_or_layers.max(1));
+                let w = if dw.tried && dw.tracked {
+                    dw.copy
+                        .iter()
+                        .map(|&(a, b)| b.saturating_sub(a) as u64)
+                        .sum::<u64>()
+                        .max(4096)
+                } else {
+                    dw.tex.est_bytes.max(4096)
+                };
                 (i, w)
             })
             .collect();
@@ -943,9 +1037,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     };
     let key = (crate::resource::memory_key(memory as u64, desc)?, class);
     let needed = usage_for(desc);
+    let shard = texture_shard(memory);
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
     {
-        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = map.as_ref().and_then(|m| m.get(&key))
             && needed & !t.usage == 0
         {
@@ -959,7 +1054,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return Some(t.clone());
         }
     }
-    let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     let mut more = 0;
     if let Some(t) = map.get(&key) {
@@ -1159,7 +1254,7 @@ pub(crate) fn note_target(t: &MetalTexture) {
 /// suballocated from Metal's shared `buf_heaps` (`make_buffer`), avoiding
 /// per-upload `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
 const CHUNK_BYTES: usize = 8 << 20;
-const MAX_POOLED_CHUNKS: usize = 16;
+const MAX_POOLED_CHUNKS: usize = 32;
 
 struct RawChunk {
     at: *mut u8,
@@ -1809,6 +1904,20 @@ impl MetalTexture {
             }
         };
         crate::watch::with_metal_physical_read(memory, len, |in_direct_res| {
+        // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
+        // taking `WRAPS.read()` per dirty page and per subresource.
+        let wrapped_spans: Vec<(usize, usize)> = if in_direct_res {
+            super::memory::wrapped_spans_in(memory, memory + len)
+        } else {
+            Vec::new()
+        };
+        let span_unwrapped = |lo: usize, hi: usize| -> bool {
+            if !in_direct_res || lo >= hi {
+                return false;
+            }
+            let idx = wrapped_spans.partition_point(|&(_, end)| end <= lo);
+            !wrapped_spans.get(idx).is_some_and(|&(s, _)| s < hi)
+        };
         type Band = Option<(std::ops::Range<u32>, std::ops::Range<usize>)>;
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
@@ -1835,14 +1944,33 @@ impl MetalTexture {
                 let v = self.min_viewed_mip.load(Ordering::Acquire);
                 if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
             };
-            // On re-uploads, hash each touched 64 KiB page slice into an L1-hot
-            // scratch page first so false-dirty, shared-page and unchanged
-            // re-faults skip `TILED` growth, detiling and GPU blits altogether.
-            let real_changed: Vec<(usize, usize)> = if tried {
+            // Clamp dirty-page hashing to the byte range of viewed mips (`min_mip..mips`)
+            // so writes to unviewed fine mips skip hashing completely.
+            let (mut viewed_lo, mut viewed_hi) = (usize::MAX, 0usize);
+            for sub in 0..sub_count {
+                if (sub as u32 % mips) >= min_mip {
+                    let (a, b) = span(sub);
+                    if a < b {
+                        viewed_lo = viewed_lo.min(a);
+                        viewed_hi = viewed_hi.max(b);
+                    }
+                }
+            }
+            // On re-uploads, hash each touched 64 KiB page slice directly (for
+            // direct reservations) or via L1-hot `PAGE_SCRATCH` first so
+            // false-dirty and unchanged re-faults skip `TILED`, detiling and blits.
+            let real_changed: Vec<(usize, usize)> = if tried && viewed_lo < viewed_hi {
+                let clamp_lo = memory + viewed_lo;
+                let clamp_hi = memory + viewed_hi;
                 let mut dirty_pis: Vec<usize> = Vec::new();
                 for &(f, e) in copy.iter().chain(zero) {
-                    let lo = f.max(memory) / page;
-                    let hi = e.min(memory + len).div_ceil(page);
+                    let a = f.max(clamp_lo);
+                    let b = e.min(clamp_hi);
+                    if a >= b {
+                        continue;
+                    }
+                    let lo = a / page;
+                    let hi = b.div_ceil(page);
                     for p in lo..hi {
                         if p >= first_page && p - first_page < num_pages {
                             dirty_pis.push(p - first_page);
@@ -1852,37 +1980,59 @@ impl MetalTexture {
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
                 if !dirty_pis.is_empty() {
-                    PAGE_SCRATCH.with(|pbuf| {
-                        let mut scratch = pbuf.borrow_mut();
-                        if scratch.len() < page {
-                            scratch.resize(page, 0);
-                        }
+                    if in_direct_res {
                         for pi in dirty_pis {
                             let p = first_page + pi;
                             let (off_lo, off_hi) = page_range(pi);
                             if off_lo >= off_hi {
                                 continue;
                             }
-                            let new_hash = if st.unmapped.contains(&p)
-                                || (in_direct_res && super::memory::range_unwrapped(memory + off_lo, memory + off_hi))
-                            {
+                            let new_hash = if st.unmapped.contains(&p) || span_unwrapped(memory + off_lo, memory + off_hi) {
                                 1
                             } else {
-                                let n = off_hi - off_lo;
-                                copy_title_bytes(
-                                    scratch.as_mut_ptr(),
-                                    (memory + off_lo) as *const u8,
-                                    n,
-                                    in_direct_res,
-                                );
-                                hash_bytes(&scratch[..n])
+                                // SAFETY: `with_metal_physical_read` holds a shared lock over
+                                // a live committed direct Metal physical reservation.
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts((memory + off_lo) as *const u8, off_hi - off_lo)
+                                };
+                                hash_bytes(slice)
                             };
                             if st.page_hashes[pi] == new_hash {
                                 continue;
                             }
                             changed_pages.push((pi, off_lo, off_hi, new_hash));
                         }
-                    });
+                    } else {
+                        PAGE_SCRATCH.with(|pbuf| {
+                            let mut scratch = pbuf.borrow_mut();
+                            if scratch.len() < page {
+                                scratch.resize(page, 0);
+                            }
+                            for pi in dirty_pis {
+                                let p = first_page + pi;
+                                let (off_lo, off_hi) = page_range(pi);
+                                if off_lo >= off_hi {
+                                    continue;
+                                }
+                                let new_hash = if st.unmapped.contains(&p) {
+                                    1
+                                } else {
+                                    let n = off_hi - off_lo;
+                                    copy_title_bytes(
+                                        scratch.as_mut_ptr(),
+                                        (memory + off_lo) as *const u8,
+                                        n,
+                                        false,
+                                    );
+                                    hash_bytes(&scratch[..n])
+                                };
+                                if st.page_hashes[pi] == new_hash {
+                                    continue;
+                                }
+                                changed_pages.push((pi, off_lo, off_hi, new_hash));
+                            }
+                        });
+                    }
                 }
                 let mut merged: Vec<(usize, usize)> = Vec::with_capacity(changed_pages.len());
                 for &(_, a, b, _) in &changed_pages {
@@ -1905,7 +2055,7 @@ impl MetalTexture {
                 }
                 let (a, b) = span(sub);
                 let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b)
-                    || (in_direct_res && super::memory::range_unwrapped(memory + a, memory + b));
+                    || span_unwrapped(memory + a, memory + b);
                 if !tried || st.hashes[sub] == 0 {
                     if unmapped_all {
                         st.hashes[sub] = 1;
@@ -1971,31 +2121,48 @@ impl MetalTexture {
             self.uploading.store(false, Ordering::Release);
             return;
         }
-        ensure_tiled(&mut tiled_vec);
-        {
-            let tiled = &mut tiled_vec[..len];
-            // Coalesce and read only the tiled bytes actually needed by the plan.
-            let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
-            for &(sub, ref band) in &plan {
-                let (a, b) = match band {
-                    Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
-                    None => span(sub),
-                };
-                if a < b {
-                    raw_spans.push((a, b));
-                }
+        // Coalesce needed tiled spans; when inside a direct Metal physical
+        // reservation with no unmapped pages in those spans, read/detile
+        // directly from title memory with zero `TILED` scratch copy.
+        let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
+        for &(sub, ref band) in &plan {
+            let (a, b) = match band {
+                Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
+                None => span(sub),
+            };
+            if a < b {
+                raw_spans.push((a, b));
             }
-            raw_spans.sort_unstable();
-            let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
-            for (a, b) in raw_spans {
-                match merged_spans.last_mut() {
-                    Some((_, end)) if a <= *end => *end = (*end).max(b),
-                    _ => merged_spans.push((a, b)),
-                }
+        }
+        raw_spans.sort_unstable();
+        let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+        for (a, b) in raw_spans {
+            match merged_spans.last_mut() {
+                Some((_, end)) if a <= *end => *end = (*end).max(b),
+                _ => merged_spans.push((a, b)),
             }
+        }
+        let use_direct = in_direct_res
+            && (st.unmapped.is_empty()
+                || merged_spans.iter().all(|&(a, b)| {
+                    st.unmapped
+                        .range((memory + a) / page..(memory + b).div_ceil(page))
+                        .next()
+                        .is_none()
+                }));
+        let tiled: &[u8] = if use_direct {
+            // SAFETY: `with_metal_physical_read` holds a shared lock over a live
+            // committed direct-mapped Metal physical reservation covering `[memory, memory + len)`.
+            unsafe { std::slice::from_raw_parts(memory as *const u8, len) }
+        } else {
+            ensure_tiled(&mut tiled_vec);
+            let dst = &mut tiled_vec[..len];
             for (a, b) in merged_spans {
-                read_span(tiled, memory, a, b, &st.unmapped, in_direct_res);
+                read_span(dst, memory, a, b, &st.unmapped, in_direct_res);
             }
+            &tiled_vec[..len]
+        };
+        {
             let element = layout.desc.element_bytes;
             let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
             let level = |n: u32, mip: u32| (n >> mip).max(1);
@@ -2053,15 +2220,26 @@ impl MetalTexture {
                     }
                 }
                 let (a, b) = span(sub);
-                let hash = hash_bytes(&tiled[a..b]);
-                if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
-                    continue;
-                }
-                if !tried && hash == 1 {
-                    // Fresh Metal private textures already contain zeros.
-                    st.hashes[sub] = 1;
-                    continue;
-                }
+                // When page hashing already confirmed a wholly-contained page inside
+                // `[a, b)` changed on a tracked re-upload, skip re-hashing the whole subresource.
+                let confirmed_by_page = tried
+                    && is_tracked
+                    && st.hashes[sub] != 0
+                    && changed_pages.iter().any(|&(_, olo, ohi, _)| olo >= a && ohi <= b);
+                let hash = if confirmed_by_page {
+                    2
+                } else {
+                    let h = hash_bytes(&tiled[a..b]);
+                    if tried && st.hashes[sub] != 2 && st.hashes[sub] == h {
+                        continue;
+                    }
+                    if !tried && h == 1 {
+                        // Fresh Metal private textures already contain zeros.
+                        st.hashes[sub] = 1;
+                        continue;
+                    }
+                    h
+                };
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -2071,8 +2249,8 @@ impl MetalTexture {
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
                 let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
-                    // Split large 2D frames (e.g. 1920x1088 video textures) across rayon workers.
-                    let band_rows = (info.height.div_ceil(4) + 1) & !1;
+                    // Align parallel bands to 16 rows so every band hits microtile detiling.
+                    let band_rows = (info.height.div_ceil(4) + 15) & !15;
                     let chunk_bytes = band_rows as usize * row as usize;
                     linear
                         .par_chunks_mut(chunk_bytes)

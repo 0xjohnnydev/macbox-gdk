@@ -231,6 +231,7 @@ impl Filter {
 pub(crate) const PLACES: usize = 4096;
 
 /// Whether the sampler runs: only then do the handlers mark exceptions.
+#[cfg(windows)]
 static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The sampler's round, which the marks name.
 static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -255,18 +256,16 @@ pub(crate) fn place(id: u32) -> usize {
 /// mac: the current thread is taking an exception (called first thing by
 /// the runtime's vectored handlers): the sampler leaves it alone for a
 /// while. Two loads when the sampler is off; no lock, no system call.
+#[cfg(windows)]
 #[inline]
 pub(crate) fn excepted() {
     use std::sync::atomic::Ordering::Relaxed;
     if !ON.load(Relaxed) {
         return;
     }
-    #[cfg(windows)]
-    {
-        // SAFETY: a plain query (it reads the thread's own block).
-        let at = place(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
-        mark(at, ROUND.load(Relaxed) + 1, QUIET_ROUNDS.load(Relaxed));
-    }
+    // SAFETY: a plain query (it reads the thread's own block).
+    let at = place(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    mark(at, ROUND.load(Relaxed) + 1, QUIET_ROUNDS.load(Relaxed));
 }
 
 /// Marks place `at` as having taken an exception in `round` (the

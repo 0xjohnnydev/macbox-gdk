@@ -28,15 +28,14 @@
 //! in the pull request). A wait memory does not meet is put to `World::owed`
 //! as before, so a submission left to the host GPU that owes it is finished.
 
-// Its callers are Windows only (`crate::queue`); the tests run everywhere.
-#![cfg_attr(not(windows), allow(dead_code))]
-
+#[cfg(windows)]
 use std::sync::OnceLock;
 
-use super::{Held, Item, Pumped, ValueWait, World};
+use super::{Held, Item, PendingLeaves, Pumped, SegmentLeaves, ValueWait, World};
 
 /// Whether the pump joins pieces across queues (`MACBOX_COALESCE_PIECES=1`;
 /// off unless set, read once).
+#[cfg(windows)]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -60,6 +59,7 @@ fn rule(value: Option<&str>) -> bool {
 /// The most host lists a piece is joined to across queues
 /// (`MACBOX_JOIN_LISTS`, default 64 as upstream; one queue's heads in a
 /// row are never split for it).
+#[cfg(windows)]
 pub(crate) fn cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| cap_rule(std::env::var("MACBOX_JOIN_LISTS").ok().as_deref()))
@@ -134,8 +134,8 @@ enum Verdict {
 fn verdict<S>(
     waits: &[ValueWait],
     piece: &[(S, bool)],
-    leaves: &dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
-    pending_leaves: Option<&dyn Fn(&ValueWait) -> Option<Option<bool>>>,
+    leaves: SegmentLeaves<'_, S>,
+    pending_leaves: Option<PendingLeaves<'_>>,
     read: &dyn Fn(u64, u8) -> Option<u64>,
     met_ahead: &dyn Fn(&ValueWait) -> bool,
 ) -> Verdict {

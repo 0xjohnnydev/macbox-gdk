@@ -10,7 +10,8 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! supplied externally at runtime via [`Tables::parse`].
+//! bundled in `bcpack-tables.bin` ([`Tables::builtin`]) or supplied via
+//! [`Tables::parse`].
 
 use std::fmt;
 
@@ -119,6 +120,11 @@ impl Reader<'_> {
 }
 
 impl Tables {
+    /// The format's built-in constant tables (`bcpack-tables.bin`).
+    pub fn builtin() -> Result<Tables, Error> {
+        Tables::parse(include_bytes!("bcpack-tables.bin"))
+    }
+
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
@@ -1594,5 +1600,10 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    #[test]
+    fn builtin_tables_parse() {
+        assert!(Tables::builtin().is_ok());
     }
 }

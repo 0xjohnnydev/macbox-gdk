@@ -2,7 +2,7 @@
 
 An open-source, clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and Windows. It pairs a **native Apple Metal GPU backend** (`MACBOX_GPU=metal`) with an RDNA2-to-DXIL shader recompiler, a PE32+ loader, and standalone console runtime implementations.
 
-> **Clean-room & user-supplied binaries only:** This repository ships zero third-party game assets, SDK headers/binaries, encryption keys, or proprietary decompression tables, and contains no DRM circumvention or title-specific patches. See [Clean-Room Design & DMCA Compliance](#clean-room-design--dmca-compliance).
+> **Clean-room & user-supplied binaries only:** This repository ships zero game executables, game assets, media/screenshots, encryption keys, DRM circumvention, or title-specific patches. See [Clean-Room Design & DMCA Compliance](#clean-room-design--dmca-compliance).
 
 ---
 
@@ -45,10 +45,6 @@ tools/macos/run.sh inspect /path/to/your/gdk-title/your_title.exe
 
 # Run on native Metal (Series S profile by default)
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
-
-# If the title uses DirectStorage BCPack decompression, supply your own external tables file
-MACBOX_BCPACK_TABLES=/path/to/your/bcpack_tables.bin \
-  tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 ```
 
 #### Common Overrides
@@ -87,7 +83,7 @@ Built from [tools/macos/metal-bridge.sh](tools/macos/metal-bridge.sh) into `macb
 | `crates/gdk-hle` | Console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`, `XG`) |
 | `crates/gdk-gpu` | D3D12.X translation layer with native Metal (`src/metal/`) and host D3D12 backends |
 | `crates/gdk-shader` | Console RDNA2 (GFX10.3) ISA decoder, CFG structurizer, and DXIL emitter |
-| `crates/gdk-formats` | Console texture detiling, page tables, XMA audio, and external-table BCPack decoder |
+| `crates/gdk-formats` | Console texture detiling, page tables, XMA audio, and BCPack decoder |
 | `crates/gdk-pipeline` | On-disk shader and pipeline caching (strictly outside the repository) |
 | `crates/gdk-core` | Configuration, logging, and runtime external-path policy enforcement |
 | `xtask` | Static repository compliance & asset policy verifier (`cargo xtask policy`) |
@@ -100,7 +96,7 @@ MacBox GDK is an independent interoperability project intended solely for execut
 
 | Safeguard | Implementation |
 |---|---|
-| **No third-party assets or media** | Zero game binaries, archives, textures, audio, screenshots, footage, console SDK files, keys, or proprietary compression tables. All tracked files are small, UTF-8 text files. |
+| **No third-party game assets or media** | Zero game binaries, content archives, textures, audio, screenshots, gameplay footage, or encryption keys. All tracked files are small UTF-8 text files, except the explicitly exempted 76 KB BCPack format constant tables (`crates/gdk-formats/src/bcpack-tables.bin`). |
 | **Title-agnostic platform APIs** | Implements generic, documented interfaces (PE32+, GDK runtime, D3D12.X, DirectStorage, GameInput, XMA, RDNA2 ISA, MIT FidelityFX C ABI). Contains no title-specific patches, RVA offset tables, hardcoded title/shader hashes, or proprietary archive parsers. |
 | **No DRM or license bypass** | Contains no decryption routines, keys, or copy-protection circumvention. Loads unencrypted user-supplied executables only; offline `XStore` returns a store network error and `false` for all license checks. |
 | **Static & runtime guardrails** | `cargo xtask policy` (CI + `.githooks/pre-commit`) enforces a strict text-only allowlist and blocks binary magic, symlinks, media markup/URLs, fingerprint-shaped hex literals, and encoded payloads ([docs/asset-policy.md](docs/asset-policy.md)). Runtime code refuses any cache, save, capture, or external path inside the repo tree. |

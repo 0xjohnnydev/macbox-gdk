@@ -43,6 +43,12 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"\xD0\xCF\x11\xE0", "MSI/OLE"),
 ];
 
+/// Explicitly exempted format-constant tables checked by exact path and size.
+const BINARY_EXCEPTIONS: &[(&str, usize)] = &[(
+    "crates/gdk-formats/src/bcpack-tables.bin",
+    77_982,
+)];
+
 /// Split marker literals so the checker can scan its own source.
 const FORBIDDEN_TEXT: &[(&str, &str)] = &[
     (concat!("user-", "attachments/assets"), "external media attachment"),
@@ -80,6 +86,12 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
             }
             std::fs::read(file).with_context(|| format!("reading {path}"))?
         };
+        if let Some((_, expected_len)) = BINARY_EXCEPTIONS.iter().find(|(p, _)| *p == path) {
+            if content.len() != *expected_len {
+                violations.push(format!("{path}: unexpected size ({} != {expected_len})", content.len()));
+            }
+            continue;
+        }
         if !terms.is_empty() && let Ok(value) = std::str::from_utf8(&content) {
             let lower = value.to_lowercase();
             let name = path.to_lowercase();

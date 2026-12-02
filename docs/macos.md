@@ -21,10 +21,6 @@ tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 
 # Series X profile
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
-
-# With user-supplied external DirectStorage BCPack tables
-MACBOX_BCPACK_TABLES=/path/to/your/bcpack_tables.bin \
-  tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 ```
 
 To rebuild the native Metal bridge manually:
@@ -40,7 +36,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | Variable | Effect |
 |---|---|
 | `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
-| `MACBOX_BCPACK_TABLES=<file>` | Path to user-supplied external BCPack constant tables (for titles using BCPack DirectStorage) |
+| `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
 | `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
 | `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |
 | `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the default native Metal bilinear spatial upscaler |

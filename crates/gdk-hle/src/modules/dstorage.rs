@@ -1075,15 +1075,16 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// Load user-supplied BCPack constant tables from `MACBOX_BCPACK_TABLES`
-/// (the repository ships no proprietary format tables).
+/// Load BCPack constant tables from `MACBOX_BCPACK_TABLES` if set, otherwise
+/// use the built-in format constant tables bundled in `gdk-formats`.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    let path = std::env::var_os("MACBOX_BCPACK_TABLES")
-        .ok_or_else(|| "MACBOX_BCPACK_TABLES is unset (external BCPack tables required)".to_owned())?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| format!("reading {}: {e}", std::path::Path::new(&path).display()))?;
-    Tables::parse(&bytes).map_err(|e| format!("parsing BCPack tables: {e}"))
+    if let Some(path) = std::env::var_os("MACBOX_BCPACK_TABLES").filter(|v| !v.is_empty()) {
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("reading {}: {e}", std::path::Path::new(&path).display()))?;
+        return Tables::parse(&bytes).map_err(|e| format!("parsing BCPack tables: {e}"));
+    }
+    Tables::builtin().map_err(|e| format!("parsing built-in BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.

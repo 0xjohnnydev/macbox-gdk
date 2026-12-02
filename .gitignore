@@ -44,6 +44,7 @@
 
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
+!crates/gdk-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf

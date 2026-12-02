@@ -49,8 +49,10 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
-| `MACBOX_FAST_MATH=1` | Enable fast-math lowering in `gdk-shader` |
-| `MACBOX_SHADER_CLEAN=1` | Enable IR cleanup passes in `gdk-shader` |
+| `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_FAST_FLUSH=0\|1` | Skip redundant 32-bit denormal flushes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |

@@ -33,30 +33,83 @@ cargo xtask policy
 tools/macos/test-metal.sh
 ```
 
-### 3. Inspect or run a user-supplied GDK executable
+### 3. Run a user-supplied GDK executable (Latest Stable Configuration)
 
 Keep all title files, caches, and save data **outside this repository** (the runtime refuses paths inside the source tree).
 
-Point `tools/macos/run.sh` at an unpacked GDK package executable (typically alongside its `MicrosoftGame.Config`, DLLs, and data files). POSIX macOS paths work directly—`run.sh` enables native Metal, configures Apple Silicon compatibility defaults, keeps Wine's prefix and caches outside the repo, and translates paths for Wine automatically:
+Use [`tools/macos/run.sh`](tools/macos/run.sh) pointing at an unpacked GDK package executable (typically alongside its `MicrosoftGame.Config`, DLLs, and data files). POSIX macOS paths work directly—`run.sh` automatically selects native Metal, builds `target/metal` if needed, wires all verified Apple Silicon stability/clarity/performance flags, keeps Wine's prefix and caches outside the repo, and converts POSIX paths to Wine `Z:\` paths:
 
 ```bash
-# Inspect PE imports and metadata without executing
+# Latest stable run (recommended): native Metal + Series S profile + all verified Apple Silicon defaults
+tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+
+# Optional: inspect PE imports and metadata without executing
 tools/macos/run.sh inspect /path/to/your/gdk-title/your_title.exe
 
-# Run on native Metal (Series S profile by default)
-tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+# Optional: store caches and saves in custom directories outside this repo
+MACBOX_CACHE_DIR=/path/to/cache \
+MACBOX_DATA_DIR=/path/to/saves \
+MACBOX_METAL_CACHE=/path/to/metal-cache \
+  tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+
+# Optional: run with Xbox Series X profile (higher memory/GPU load; Series S is the recommended default)
+tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
 ```
 
-#### Common Overrides
+> **First launch:** The first run builds the translated DXIL shader cache and sharded Metal `MTLBinaryArchive` cache on disk (so initial frame times are slower while shaders compile). Subsequent launches reuse the warm cache automatically.
+
+#### What `tools/macos/run.sh` Enables by Default
+
+Every switch below is set automatically by `tools/macos/run.sh` and can be overridden in your shell environment (e.g., `MACBOX_BVH_BUILDER=0 tools/macos/run.sh ...`):
+
+- **Backend & console profile:** `MACBOX_GPU=metal`, Series S profile (`--console series-s`, default), built-in BCPack tables, native Metal bilinear spatial upscaler (`MACBOX_FIDELITYFX_SPATIAL=1` default), Series S multi-plane overlay compositing (`MACBOX_PRESENT_PLANE=0`, `MACBOX_PRESENT_COMPOSITE=1`), `MACBOX_SCREEN_PASS_WAIT=15`
+- **Shader clarity & GPU compute optimizations:** `MACBOX_UAV_SIZE_LEVEL0=1` (prevents blocky writable-UAV dimension artifacts on Metal), `MACBOX_FAST_MATH=1`, `MACBOX_FAST_FLUSH=1`, `MACBOX_SHADER_CLEAN=1`, `MACBOX_HALVES_FAST_FIRST=1`, `MACBOX_CODE_TABLE_LOADS=1`, `MACBOX_SHADER_OPT=64`, `MACBOX_QUAD_SWAP=1`
+- **RDNA2 wave64-to-SIMD32 compatibility:** `MACBOX_HALVES_LOCAL=1`, `MACBOX_HALVES_SHARED_LDS=1`, `MACBOX_HALVES_EXCHANGE=1`, `MACBOX_HALVES_WALK=1`, `MACBOX_HALVES_LDS_ROUNDS=1`, `MACBOX_HALVES_WHOLE_WAVE=1`, `MACBOX_DESCRIPTOR_AS_DATA=1`
+- **Memory, ray tracing, DirectStorage & input:** `MACBOX_FAULT_TRACKING=1`, `MACBOX_ALIAS_BUFFERS=1`, `MACBOX_COPY_ORDER=split`, `MACBOX_BVH_BUILDER=1`, `MACBOX_DISPATCH_CLAMPS=1`, `MACBOX_BATCH_CLAMPS=1`, `MACBOX_METAL_BC_CASTS=1`, `MACBOX_NULL_PAGE=1`, `MACBOX_PLACED_TWIN=1`, `MACBOX_VIEW_INLINE=all`, `MACBOX_DSTORAGE_ORDER=1`, `MACBOX_DSTORAGE_OPTIONS=1`, `MACBOX_INPUT_LATCH=1`
+
+<details>
+<summary>Running <code>gdk-run.exe</code> directly under Wine (without <code>tools/macos/run.sh</code>)</summary>
+
+If you launch `gdk-run.exe` from your own script or Wine bottle instead of `tools/macos/run.sh`, export these variables to match the latest stable preset (converting paths passed to `gdk-run.exe` to Wine `Z:\...` paths):
+
+```bash
+export WINEDEBUG=-all
+export WINEDLLOVERRIDES='mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b'
+export ROSETTA_ADVERTISE_AVX=1
+export WINEDLLPATH="/path/to/macbox-gdk/target/metal"
+
+export MACBOX_GPU=metal
+export MACBOX_METAL_DLL='Z:\path\to\macbox-gdk\target\metal\x86_64-windows\macbox_metal.dll'
+export MACBOX_MSC_LIB='/path/to/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib'
+export MACBOX_METAL_CACHE="$HOME/Library/Caches/macbox-gdk/metal-cache"
+
+export MACBOX_FAULT_TRACKING=1 MACBOX_ALIAS_BUFFERS=1 MACBOX_COPY_ORDER=split
+export MACBOX_DSTORAGE_ORDER=1 MACBOX_DSTORAGE_OPTIONS=1
+export MACBOX_HALVES_LOCAL=1 MACBOX_HALVES_SHARED_LDS=1 MACBOX_HALVES_EXCHANGE=1
+export MACBOX_HALVES_WALK=1 MACBOX_HALVES_LDS_ROUNDS=1 MACBOX_HALVES_WHOLE_WAVE=1
+export MACBOX_HALVES_FAST_FIRST=1 MACBOX_UAV_SIZE_LEVEL0=1 MACBOX_CODE_TABLE_LOADS=1
+export MACBOX_SHADER_CLEAN=1 MACBOX_FAST_MATH=1 MACBOX_FAST_FLUSH=1
+export MACBOX_DESCRIPTOR_AS_DATA=1 MACBOX_SHADER_OPT=64 MACBOX_QUAD_SWAP=1
+export MACBOX_BVH_BUILDER=1 MACBOX_DISPATCH_CLAMPS=1 MACBOX_BATCH_CLAMPS=1
+export MACBOX_METAL_BC_CASTS=1 MACBOX_NULL_PAGE=1 MACBOX_PLACED_TWIN=1
+export MACBOX_VIEW_INLINE=all MACBOX_INPUT_LATCH=1
+```
+
+</details>
+
+#### Useful Runtime Overrides
 
 | Option / Variable | Effect |
 |---|---|
 | `--console series-x` | Report Xbox Series X instead of the default Series S profile |
+| `MACBOX_WINDOW_MAX=1280x720` | Cap the initial window size (`MACBOX_PRESENT_MAX=1280x720` caps swapchain present size) |
+| `MACBOX_METAL_FPS_OVERLAY=0` | Hide the built-in Metal FPS HUD overlay |
+| `MACBOX_METAL_STATS=1\|2\|3` | Enable built-in Metal hardware counters (`1`), pass timings (`2`), or per-pipeline compute timings (`3`) |
+| `MACBOX_LOG=info` | Print frame summaries (`fps`, `frame_ms`, `gpu_ms`, `upload_ms`) and runtime logs |
+| `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the default native Metal bilinear spatial upscaler |
+| `MACBOX_BVH_BUILDER=0` | Disable ray-tracing acceleration-structure builder dispatches |
 | `MACBOX_GPU=d3d12` | Use Apple's D3DMetal instead of the default native Metal backend |
-| `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the default native Metal bilinear spatial upscaler (spatial mode disables temporal jitter) |
-| `MACBOX_OUTPUT=1280x720` | Set the initial window resolution (`MACBOX_PRESENT_MAX` caps present size) |
 | `MACBOX_CACHE_DIR` / `MACBOX_DATA_DIR` | Override shader-cache and save-data directories outside the repo (or configure [macbox.example.toml](macbox.example.toml)) |
-| `MACBOX_METAL_STATS=1\|2\|3` | Enable built-in Metal hardware counters (`1`), pass timings (`2`), or hot-pipeline compute timings (`3`) |
 
 See [docs/macos.md](docs/macos.md) for the full list of switches and controller setup.
 

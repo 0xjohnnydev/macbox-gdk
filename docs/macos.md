@@ -69,6 +69,10 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
+## Benchmarking native Metal
+
+See [native Metal benchmarks](metal-benchmarks.md) for synthetic output checks and matched timing runs.
+
 ## Running Tests Under Wine
 
 ```bash

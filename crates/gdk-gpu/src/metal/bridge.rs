@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 16;
+pub(crate) const ABI: u64 = 17;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +43,8 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
+    #[cfg(test)]
+    ArchiveStats = 17,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -104,6 +106,9 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
+    /// The pipeline cache folder (`MACBOX_METAL_CACHE`, else
+    /// `MACBOX_CACHE_DIR`; a POSIX or Wine `Z:` path), NUL-ended; empty: none.
+    pub(crate) cache: [u8; 1024],
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
 }
@@ -302,6 +307,25 @@ pub(crate) struct SamplerArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+}
+
+/// The pipeline archive's counters (`archive_stats`); `flush` first waits
+/// for queued registrations and writes the shard if it changed.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ArchiveStatsArgs {
+    pub(crate) flush: u64,
+    /// Whether new pipelines are recorded into a shard at all.
+    pub(crate) enabled: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    /// Shards read at start, and shards written since.
+    pub(crate) shards_loaded: u64,
+    pub(crate) shards_written: u64,
+    pub(crate) add_failures: u64,
+    pub(crate) save_failures: u64,
+    pub(crate) rename_failures: u64,
 }
 
 #[cfg(test)]

@@ -68,12 +68,12 @@ impl std::hash::Hasher for ShapeHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let v = u64::from_ne_bytes(c.try_into().unwrap());
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let v = u64::from_ne_bytes(chunk);
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
         }
-        for &b in chunks.remainder() {
+        for &b in remainder {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
         }
         self.0 = h;
@@ -103,10 +103,13 @@ static SHAPE_TABLE: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes { 
 static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const TLS_CACHE_LEN: usize = 128;
+type ShapeNumberEntry = (u64, Shape, u32);
+type ShapeIdEntry = (u32, Shape);
+
 thread_local! {
-    static SHAPE_NUM_CACHE: std::cell::RefCell<Box<[Option<(u64, Shape, u32)>; TLS_CACHE_LEN]>> =
+    static SHAPE_NUM_CACHE: std::cell::RefCell<Box<[Option<ShapeNumberEntry>; TLS_CACHE_LEN]>> =
         std::cell::RefCell::new(Box::new([None; TLS_CACHE_LEN]));
-    static SHAPE_BY_ID_CACHE: std::cell::RefCell<Box<[Option<(u32, Shape)>; TLS_CACHE_LEN]>> =
+    static SHAPE_BY_ID_CACHE: std::cell::RefCell<Box<[Option<ShapeIdEntry>; TLS_CACHE_LEN]>> =
         std::cell::RefCell::new(Box::new([None; TLS_CACHE_LEN]));
 }
 
@@ -225,6 +228,7 @@ pub(super) fn words(view: &View, placed: bool) -> Option<[u32; 2]> {
 }
 
 /// The `(address, size)` of an inline [`CONSTANT`] record; `None` for other kinds.
+#[cfg(windows)]
 #[inline]
 pub(super) fn constant_parts(i: u32, generation: u32) -> Option<(u64, u32)> {
     if kind(generation) != CONSTANT {

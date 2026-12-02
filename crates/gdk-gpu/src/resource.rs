@@ -233,6 +233,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// 24-bit depth it never tested EQUAL against a draw on the RX 6700 XT.
 /// shortcut: a depth bias on such a target counts in float steps, not
 /// 1/65535; scale it if a title's 16-bit depth biased draws show acne.
+#[cfg(windows)]
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 20,
@@ -244,10 +245,12 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 
 /// R8G8B8A8_UNORM, which stands in for a packed 16-bit render target the
 /// host cannot make (see [`target_format`]).
+#[cfg(windows)]
 const RGBA8_UNORM: u32 = 28;
 
 /// The console's packed 16-bit colour formats a title renders to:
 /// B5G5R5A1_UNORM (86) and B4G4R4A4_UNORM (115).
+#[cfg(windows)]
 const PACKED_16: [u32; 2] = [86, 115];
 
 /// Whether the host GPU lacks render-target or typed unordered-access
@@ -286,16 +289,12 @@ fn host_lacks_target(format: u32) -> bool {
     })
 }
 
-#[cfg(not(windows))]
-fn host_lacks_target(_: u32) -> bool {
-    false
-}
-
 /// The format a render target or unordered-access texture of `format` is
 /// made in on the host, and that render target views and pipelines name:
 /// R8G8B8A8_UNORM for a packed 16-bit format the GPU cannot render to or
 /// write typed (each channel keeps its value, with more precision); else
 /// the format as the host has it. Textures only sampled keep theirs.
+#[cfg(windows)]
 pub(crate) fn target_format(format: u32) -> u32 {
     let format = pc_format(format);
     if PACKED_16.contains(&format) && host_lacks_target(format) {
@@ -342,6 +341,7 @@ pub(crate) fn family(format: u32) -> u32 {
 }
 
 /// sRGB formats and their linear twins.
+#[cfg(windows)]
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
 /// The format a view of a title texture must name when its host copy is
@@ -356,16 +356,10 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     (format != own).then_some(own)
 }
 
-/// Without a host device there is no host copy, so no view needs to
-/// rename its format.
-#[cfg(not(windows))]
-pub(crate) fn view_format(_this: This) -> Option<u32> {
-    None
-}
-
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.
+#[cfg(windows)]
 pub(crate) const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 
 /// Mip levels, the full chain for 0.
@@ -399,14 +393,16 @@ pub(crate) struct PlacedFootprint {
     pub(crate) row_pitch: u32,
 }
 
+#[cfg(any(windows, test))]
 impl PlacedFootprint {
     /// A footprint at `offset` (tests).
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub(crate) fn new(offset: u64, format: u32, width: u32, height: u32, row_pitch: u32) -> Self {
         Self { offset, format, width, height, depth: 1, row_pitch }
     }
 
     /// The bytes it spans in a buffer: every row pitched but the last.
+    #[cfg(windows)]
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
         let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
@@ -1273,6 +1269,7 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     Some(d)
 }
 
+#[cfg(any(windows, test))]
 const DEPTH: u32 = 2;
 #[cfg(windows)]
 const UNORDERED: u32 = 4;
@@ -1285,6 +1282,7 @@ const USES: u32 = 0x7;
 /// and texels of an element), and whether it is a depth texture (which
 /// cannot share with colour ones on the host).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg(any(windows, test))]
 pub(crate) struct MemoryKey {
     address: u64,
     dimension: u32,
@@ -1300,6 +1298,7 @@ pub(crate) struct MemoryKey {
 
 /// The texture memory `desc` describes at `address`; `None` for buffers
 /// and formats without a known element.
+#[cfg(any(windows, test))]
 pub(crate) fn memory_key(address: u64, desc: &ResourceDesc) -> Option<MemoryKey> {
     if desc.dimension == BUFFER {
         return None;
@@ -1612,6 +1611,7 @@ fn desc1_of(p: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> wi
 }
 
 /// A texture's console memory and description; `None` for buffers.
+#[cfg(windows)]
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;
@@ -1622,6 +1622,7 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 
 /// A texture's description as words (the layout of placed views'
 /// resource descriptions); `None` for buffers.
+#[cfg(windows)]
 pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
     let (_, desc) = texture_memory(this)?;
     let mut words = [0u32; 14];
@@ -1686,6 +1687,7 @@ pub(crate) fn brief(this: This) -> (u32, u64, u32, u32, u32) {
 }
 
 /// A texture's format as the title gave it.
+#[cfg(windows)]
 pub(crate) fn title_format(this: This) -> Option<u32> {
     (!this.is_null()).then(|| resource(this).desc.format)
 }
@@ -1834,6 +1836,7 @@ fn evictable(t: &HostTexture) -> bool {
 /// shader-visible heaps may be given up until a shader writes through a
 /// heap (: ~1.5 GB on an 8 GB Mac, where none did); their null slots
 /// are made again before that write reaches the GPU.
+#[cfg(windows)]
 pub(crate) fn evict_heap_uav() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MACBOX_EVICT_HEAP_UAV").is_some_and(|v| v != "0"))
@@ -2726,6 +2729,7 @@ pub(crate) extern "system" fn create_at_address(
 /// shortcut: never released (one host texture per distinct address and
 /// description viewed); release them when the title unmaps or reuses the
 /// memory once streaming grows VRAM use.
+#[cfg(windows)]
 const PLACED_SHARDS: usize = 64;
 #[cfg(windows)]
 static PLACED_TEXTURES: [std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>>; PLACED_SHARDS] =

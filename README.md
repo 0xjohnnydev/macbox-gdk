@@ -157,6 +157,34 @@ MacBox GDK is an independent interoperability project intended solely for execut
 
 ---
 
+## Reporting Issues & Contributing
+
+### Found an Issue? (Humans & AI Assistants)
+
+If you—or an AI coding assistant helping you build, test, or run MacBox GDK—encounter a setup failure, crash, missing console API, shader translation bug, or Metal rendering/performance issue, please open a report on [GitHub Issues](https://github.com/0xjohnnydev/macbox-gdk/issues) (or via `gh issue create -R 0xjohnnydev/macbox-gdk`).
+
+To help triage and fix issues quickly, include:
+
+- **Environment:** Apple Silicon model (or Windows GPU), OS version, Game Porting Toolkit version, and commit hash (`git rev-parse --short HEAD`)
+- **Command & flags:** Exact launch or test command (e.g. `tools/macos/run.sh ...`, `--console series-s|series-x`, and any `MACBOX_*` overrides)
+- **Diagnostic output:** Relevant `MACBOX_LOG=info` / `MACBOX_METAL_STATS=1` lines, compiler/linker errors, failing test output (`cargo test --workspace` or `tools/macos/test-metal.sh`), or a minimal synthetic repro
+- **Clean-room details only:** Describe the generic platform behavior (GDK API, PE loader, RDNA2/DXIL instruction, D3D12.X/Metal call). **Never upload or paste** proprietary binaries, game assets, screenshots/videos, shader dumps, encryption keys, executable hashes, or commercial title-specific offsets.
+
+### Pull Requests Welcome
+
+Pull requests are very welcome—including clean-room fixes, new GDK/D3D12.X/Metal API coverage, shader recompiler improvements, and docs—whether written manually or with AI assistance:
+
+1. Read [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and [docs/asset-policy.md](docs/asset-policy.md) first (keep every change strictly title-agnostic and GPL-3.0-or-later compatible).
+2. Add synthetic unit or Metal/DXIL shader tests covering your change.
+3. Verify locally before opening a PR on [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk/pulls):
+   ```bash
+   cargo xtask policy
+   cargo test --workspace
+   tools/macos/test-metal.sh   # when changing Metal bridge / backend code
+   ```
+
+---
+
 ## Documentation
 
 - [docs/macos.md](docs/macos.md) — Apple Silicon Metal backend, environment variables, controllers, and testing

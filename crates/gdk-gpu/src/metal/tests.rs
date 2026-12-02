@@ -661,7 +661,8 @@ const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"
 /// Indirect dispatches clamped on the GPU as the D3D12 path clamps them:
 /// records 16 bytes apart in title memory, {3, 1, 1}, {70000, 70000, 1}
 /// (past 2^20 groups: runs empty), {2, 2, 1}, {5, 1, 1}; with a count of 3
-/// the last never runs. count-test.hlsl counts the groups that ran.
+/// the last never runs. A separate pass checks the wide-dispatch limit.
+/// count-test.hlsl counts the groups that ran.
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
@@ -688,22 +689,30 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     for (i, r) in [[3u32, 1, 1], [70000, 70000, 1], [2, 2, 1], [5, 1, 1]].iter().enumerate() {
         words[i * 4..i * 4 + 3].copy_from_slice(r);
     }
-    let run = |count: Option<u32>| -> u32 {
+    let run = |count: Option<u32>, widest: u32| -> u32 {
         let words = memory.words();
         words[0x100 / 4] = count.unwrap_or(0);
         words[0x200 / 4] = 0;
         let counter = (w.gpu + 0x200).to_le_bytes();
         let mut s = Stream::default();
         let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter };
-        s.indirect(what, (w.handle, 0), 16, 4, count.map(|_| (w.handle, 0x100)), 1 << 20);
+        s.indirect(what, (w.handle, 0), 16, 4, count.map(|_| (w.handle, 0x100)), widest);
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
         memory.words()[0x200 / 4]
     };
-    assert_eq!(run(Some(3)), 3 + 4, "the first three records, the second run empty");
-    assert_eq!(run(None), 3 + 4 + 5, "all four");
-    assert_eq!(run(Some(0)), 0, "a count of 0 runs none");
+    const WIDE: u32 = 1 << 20;
+    const NARROW: u32 = 65_535;
+    assert_eq!(run(Some(3), WIDE), 3 + 4, "the first three records, the second run empty");
+    assert_eq!(run(None, WIDE), 3 + 4 + 5, "all four");
+    assert_eq!(run(Some(0), WIDE), 0, "a count of 0 runs none");
+
+    memory.words()[0] = NARROW + 1;
+    assert_eq!(run(Some(1), WIDE), NARROW + 1, "wide mode runs every group");
+    assert_eq!(run(Some(1), NARROW), NARROW, "narrow mode clamps the same record");
+    memory.words()[0] = WIDE + 1;
+    assert_eq!(run(Some(1), WIDE), NARROW, "a record past the wide limit falls back to the narrow cap");
     m.release(w.handle);
     m.release(pipeline.handle);
 }

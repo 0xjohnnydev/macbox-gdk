@@ -68,7 +68,14 @@ fi
 
 # Generic Apple Silicon / RDNA2 wave64-to-SIMD32 / DirectStorage compatibility
 # defaults (override any switch in your environment).
-d MACBOX_FAULT_TRACKING 1
+# macOS 26.x Rosetta cannot resume 32-byte AVX stores across write-guarded
+# pages; default fault tracking off below macOS 27 unless explicitly set.
+MACOS_MAJOR="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
+if [ "${MACOS_MAJOR:-0}" -ge 27 ] 2>/dev/null; then
+    d MACBOX_FAULT_TRACKING 1
+else
+    d MACBOX_FAULT_TRACKING 0
+fi
 d MACBOX_VETTED_PAGES 1
 d MACBOX_OPENED_FAULTS 1
 d MACBOX_WATCH_RUNS 1

@@ -1467,15 +1467,6 @@ fn open_line(frames: f64) -> String {
     )
 }
 
-/// mac (`MACBOX_PREP_FLUSH`): whether takes may be made together
-/// ([`Tracked::take_many`]): not while a switch decides something per take
-/// (`MACBOX_NMT_PAGES`).
-pub(crate) fn take_many_allowed() -> bool {
-    !crate::nmt_pages::copies()
-        && !crate::nmt_pages::views()
-        && !crate::nmt_pages::counting()
-}
-
 /// Queries Windows for the runtime region ends of `unknown` (sorted, deduped
 /// page numbers) outside `GUARDS` so `protect_asked` and `guard_aliases` do
 /// not stall write faults on `VirtualQuery` / `GetWriteWatch` calls.
@@ -1748,7 +1739,9 @@ impl Tracked {
     /// guarded per 4 MiB stripe completely outside `GUARDS` so `VirtualProtect`
     /// syscalls never stall write faults on unrelated stripes.
     ///
-    /// Only where nothing else decides per take ([`take_many_allowed`]).
+    /// `MACBOX_NMT_PAGES=copies|views` leave pages unguarded per request as
+    /// in [`Tracked::take_split`]; its `count` line does not count the pages
+    /// guarded here.
     pub(crate) fn take_many(reqs: &[(&Tracked, usize, usize)]) -> Vec<(Runs, Runs)> {
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(reqs.len());
         let hot_k = hot_open();
@@ -1772,11 +1765,21 @@ impl Tracked {
             {
                 all_hot.extend(t.streak_recent_at(&pages, k, frame));
             }
-            let whole: Vec<usize> = pages
+            let mut whole: Vec<usize> = pages
                 .iter()
                 .copied()
                 .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
                 .collect();
+            // `MACBOX_NMT_PAGES`, as in `take_split`: pages left unguarded
+            // for this tracker stay in its changed set and are copied again.
+            if t.changed.3 && crate::nmt_pages::copies() {
+                t.keep_zero_copy_open(&mut whole);
+            }
+            if crate::nmt_pages::views() && !whole.is_empty() {
+                let (rest, kept) = t.split_many_views(&guards_read(), &whole);
+                whole = rest;
+                crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
+            }
             for &p in &whole {
                 page_reqs.push((p, req_idx));
             }
@@ -3869,6 +3872,28 @@ pub(crate) mod tests {
         assert!(read_only(p), "armed: guarded");
         assert!(!t.changed(p / PAGE));
         t.disarm();
+        title_memory_remapped(p, PAGE);
+        drop(t);
+        crate::nmt_pages::tests::set(None);
+        free(p);
+    }
+
+
+    /// `MACBOX_NMT_PAGES=views` holds in the batched take as in a single one.
+    #[test]
+    fn take_many_leaves_pages_shown_at_many_addresses_open_with_views() {
+        crate::nmt_pages::tests::set(Some("views"));
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        // Links to 65 addresses with nothing mapped (only the links count).
+        let far: Vec<usize> = (0..65).map(|k| 0x7d00_0000_0000 + k * PAGE).collect();
+        title_memory_aliased(p, &far);
+        let reqs = [(&t, p, p + 2 * PAGE)];
+        assert_eq!(Tracked::take_many(&reqs)[0].0, [(p, p + 2 * PAGE)]);
+        assert!(writable(p), "shown at many addresses: left open");
+        assert!(read_only(p + PAGE), "the other page is guarded");
+        assert!(t.changed(p / PAGE) && !t.clean());
+        assert_eq!(Tracked::take_many(&reqs)[0].0, [(p, p + PAGE)], "copied at every take");
         title_memory_remapped(p, PAGE);
         drop(t);
         crate::nmt_pages::tests::set(None);

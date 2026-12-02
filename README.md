@@ -29,7 +29,7 @@ Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Win
 cargo test --workspace
 cargo xtask policy
 
-# 64 synthetic Metal GPU integration tests under Wine (no external title data required)
+# 65 synthetic Metal GPU integration tests under Wine (no external title data required)
 tools/macos/test-metal.sh
 ```
 
@@ -109,6 +109,7 @@ export MACBOX_VIEW_INLINE=all MACBOX_INPUT_LATCH=1
 | `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the native MetalFX upscaler backend (`temporal` default, `spatial`, or `bilinear` compute fallback) |
 | `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the native Metal FidelityFX upscaler stand-in |
 | `MACBOX_METAL_STRETCH=1` | Stretch presented frame to fill the drawable instead of aspect-preserving letterboxing |
+| `MACBOX_HOT_OPEN=<k\|0>` | Keep frequently-written tracked pages open after `k` consecutive hits (`4` by default on native Metal; `0` disables) |
 | `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled compute pipelines (default `20` ms; graphics default `12` ms via `MACBOX_GRAPHICS_BUDGET_MS`) |
 | `MACBOX_BVH_BUILDER=0` | Disable ray-tracing acceleration-structure builder dispatches |
 | `MACBOX_GPU=d3d12` | Use Apple's D3DMetal instead of the default native Metal backend |
@@ -156,7 +157,7 @@ MacBox GDK is an independent interoperability project intended solely for execut
 | **Title-agnostic platform APIs** | Implements generic, documented interfaces (PE32+, GDK runtime, D3D12.X, DirectStorage, GameInput, XMA, RDNA2 ISA, MIT FidelityFX C ABI). Contains no title-specific patches, RVA offset tables, hardcoded title/shader hashes, or proprietary archive parsers. |
 | **No DRM or license bypass** | Contains no decryption routines, keys, or copy-protection circumvention. Loads unencrypted user-supplied executables only; offline `XStore` returns a store network error and `false` for all license checks. |
 | **Static & runtime guardrails** | `cargo xtask policy` (CI + `.githooks/pre-commit`) enforces a strict text-only allowlist and blocks binary magic, symlinks, media markup/URLs, fingerprint-shaped hex literals, and encoded payloads ([docs/asset-policy.md](docs/asset-policy.md)). Runtime code refuses any cache, save, capture, or external path inside the repo tree. |
-| **100% synthetic test suite** | All workspace unit tests and all 64 Metal GPU tests (`tools/macos/test-metal.sh`) run exclusively on synthetic HLSL shaders and `tests/fixtures/hle-probe`. |
+| **100% synthetic test suite** | All workspace unit tests and all 65 Metal GPU tests (`tools/macos/test-metal.sh`) run exclusively on synthetic HLSL shaders and `tests/fixtures/hle-probe`. |
 
 ---
 
@@ -164,15 +165,16 @@ MacBox GDK is an independent interoperability project intended solely for execut
 
 ### Recent Changes
 
+- **Streaming CPU & write-watch pacing optimizations:** Enabled `MACBOX_HOT_OPEN=4` by default on native Metal with lock-free atomic read-side takes, frame-windowed streak promotion in `take_many` (opening genuinely per-frame dynamic pages while keeping cold streaming bursts guarded), shorter `take_many` guard-lock holds (`32` pages), batched `drop_many` / coalesced unprotects, read-side early exits for untracked remaps and unaliased maps, zero-syscall direct-reservation texture page hashing via an L1-hot `PAGE_SCRATCH` buffer, `WRAPS`-backed descriptor-heap sync range lookups (avoiding per-page `VirtualQuery` syscalls across write-watch protection boundaries), relaxed inner descriptor-entry stores, per-wrap/per-address ring validation (`REMOVED_RING` / `GROW_RING`) to skip unrelated segment re-resolution at submission, and a per-phase CPU breakdown under `MACBOX_METAL_STATS=1` (`65/65` synthetic Metal tests).
 - **Native Metal shader-switch defaults:** `MACBOX_UAV_SIZE_LEVEL0` and `MACBOX_CODE_TABLE_LOADS` now default to enabled whenever `MACBOX_GPU=metal` is active (with explicit `=0` opt-out), preventing blocky writable-UAV dimension artifacts when launching `gdk-run.exe` outside `tools/macos/run.sh`.
 - **Streaming memory, lock contention & compile-stall reductions:** Console-RAM-bounded Metal texture eviction, zero-copy skip for unwrapped detached pages in direct physical reservations, lock-light non-overlapping buffer wrapping, batched physical unmaps, 4–8 MiB coalesced physical spans with cold-span eviction, `WrapCacheGuard` in `MetalQueue::pump`, and live-gameplay compute (`20 ms`) / graphics (`12 ms`) pipeline wait budgets.
 - **MetalFX temporal upscaling & linear aspect-preserving present:** Native `MTLFXTemporalScaler` (default, with Halton(2,3) jitter phase/offset queries), `MTLFXSpatialScaler`, bilinear fallback, `RGB9E5` destination packing, hardware linear presentation/overlay filtering, aspect-preserving letterboxing, and exact client-ratio window sizing (bridge ABI 16, macOS 15 SDK compatible).
 - **Concurrent compute & fast IR defaults:** Pipeline-ordered concurrent Metal compute (`MACBOX_METAL_SERIAL_COMPUTE=pipeline`), `MACBOX_METAL_FAST_IR=1`, and AMD `clzero` clear-loop translation for non-CLZERO / Rosetta hosts.
-- **DirectStorage & CI hardening:** Bundled BCPack format constant tables by default, cross-platform GitHub Actions CI (`policy`, host tests, Windows non-D3D12 tests, Clippy correctness), and `64/64` synthetic hardware Metal tests.
+- **DirectStorage & CI hardening:** Bundled BCPack format constant tables by default, cross-platform GitHub Actions CI (`policy`, host tests, Windows non-D3D12 tests, Clippy correctness), and `65/65` synthetic hardware Metal tests.
 
 ### Active Roadmap
 
-- [ ] **Smooth high-speed streaming frame pacing:** Eliminate CPU/upload spikes (`upload_ms` detiling, write-watch scanning, and descriptor/heap churn) that drop frame rate during dense dynamic object & terrain streaming.
+- [ ] **Descriptor mirroring & high-load streaming pacing:** Further reduce CPU time spent scanning and mirroring large shader-visible descriptor heaps and eliminate remaining frame-gap spikes during heavy multi-zone asset bursts.
 - [ ] **Long-session GPU memory cap:** Track and bound long-lived Metal texture/heap/staging allocations so extended multi-zone sessions stay flat on unified memory without drifting upward over time.
 - [ ] **Wave64-to-SIMD32 compute accuracy:** Expand exact cross-half LDS/UAV ordering coverage (`MACBOX_HALVES_ORDER`, `MACBOX_HALVES_LDS_ORDER`, `MACBOX_HALVES_ACROSS`) with minimal barrier overhead.
 - [ ] **GPU throughput & shader lowering:** Continue cutting per-frame `gpu_ms` via tighter Metal encoder batching, IR lowering cleanups, and redundant barrier/render-pass elimination.

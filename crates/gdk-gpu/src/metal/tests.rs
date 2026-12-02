@@ -1141,3 +1141,83 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
         m.release(h);
     }
 }
+
+#[test]
+fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
+    let Some(m) = bridge("temporal_upscale_after_render_pass_with_depth32_stencil8") else { return };
+    let (in_w, in_h) = (64u32, 64u32);
+    let (out_w, out_h) = (128u32, 128u32);
+    let color = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(in_w), height: u64::from(in_h),
+        usage: 1 | 4, storage: 2, ..Default::default()
+    }).expect("private RGBA16F color");
+    let depth = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::DEPTH32_FLOAT_STENCIL8, width: u64::from(in_w), height: u64::from(in_h),
+        usage: 1 | 4, storage: 2, ..Default::default()
+    }).expect("private Depth32Float_Stencil8 depth");
+    let motion = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RG16_FLOAT, width: u64::from(in_w), height: u64::from(in_h),
+        usage: 1 | 4, storage: 2, ..Default::default()
+    }).expect("private RG16F motion");
+    let dst = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R32_UINT, width: u64::from(out_w), height: u64::from(out_h),
+        usage: 1 | 2 | 16, storage: 0, ..Default::default()
+    }).expect("R32_UINT rgb9e5 dst");
+
+    let errors_before = m.errors();
+    let mut commands = Stream::default();
+    // Clear color + motion + depth/stencil in a render pass so `rfence_armed` is
+    // active right before `K_TEMPORAL_UPSCALE` splits into a dedicated retained CB.
+    let clear = |tex| stream::Attachment { texture: tex, load: 1, store: 0, ..Default::default() };
+    commands.pass(
+        &[
+            (clear(color.handle), [1.0, 0.5, 0.25, 1.0]),
+            (clear(motion.handle), [0.0, 0.0, 0.0, 0.0]),
+        ],
+        Some((clear(depth.handle), 0.5)),
+        Some((clear(depth.handle), 0)),
+        (in_w, in_h),
+        1,
+        1,
+    );
+    commands.end_pass();
+    // First temporal pass (mode 0, flags HDR | depthReversed | autoExposure | reset),
+    // then a second temporal pass (reset=0), then a spatial pass (mode 1).
+    for (i, mode) in [(0usize, 0u64), (1, 0), (2, 1)] {
+        let flags = (0x01u64 | 0x08 | 0x20) | (u64::from(i == 0) << 16) | (mode << 18);
+        commands.temporal_upscale(
+            color.handle,
+            depth.handle,
+            motion.handle,
+            0,
+            0,
+            dst.handle,
+            [in_w, in_h],
+            [out_w, out_h],
+            [in_w, in_h],
+            if i == 1 { [0.25, -0.1667] } else { [0.0, 0.0] },
+            [1.0, 1.0],
+            1.0,
+            0.0,
+            flags,
+        );
+    }
+    let serial = m.submit(&mut commands).expect("submit render + temporal/spatial upscale");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "render + temporal upscale timed out");
+    assert_eq!(m.errors(), errors_before, "render + temporal/spatial upscale produced GPU errors");
+
+    let mut packed = vec![0u32; (out_w * out_h) as usize];
+    m.texture_region(dst.handle, false, (out_w, out_h), packed.as_mut_ptr().cast(), (out_w * 4) as usize);
+    let unpack = |w: u32| -> [f32; 3] {
+        let scale = f32::exp2(((w >> 27) as i32 - 24) as f32);
+        [(w & 0x1ff) as f32 * scale, ((w >> 9) & 0x1ff) as f32 * scale, ((w >> 18) & 0x1ff) as f32 * scale]
+    };
+    let center = unpack(packed[(64 * out_w + 64) as usize]);
+    let want = [1.0f32, 0.5, 0.25];
+    for c in 0..3 {
+        assert!((center[c] - want[c]).abs() < 0.08, "center={center:?} want={want:?}");
+    }
+    for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+        m.release(h);
+    }
+}

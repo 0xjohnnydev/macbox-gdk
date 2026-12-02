@@ -1675,6 +1675,16 @@ static int use_binary_archive(void)
     return on && read_archives.count > 0;
 }
 
+static int is_transient_compiler_error(NSError *error)
+{
+    if (!error) return 0;
+    NSString *desc = error.localizedDescription;
+    if (!desc) return 0;
+    return ([desc rangeOfString:@"interrupt" options:NSCaseInsensitiveSearch].location != NSNotFound
+            || [desc rangeOfString:@"compiler service" options:NSCaseInsensitiveSearch].location != NSNotFound
+            || [desc rangeOfString:@"XPC" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -1709,6 +1719,12 @@ static NTSTATUS make_pipeline(void *p)
             if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
             cd.binaryArchives = nil;
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+            if (!pipeline && is_transient_compiler_error(error)) {
+                fprintf(stderr, "macbox_metal: compiler service interrupted; retrying compute pipeline once\n");
+                usleep(50000);
+                error = nil;
+                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+            }
             if (pipeline) {
                 enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
                     [wa addComputePipelineFunctionsWithDescriptor:cd error:nil];
@@ -1849,6 +1865,12 @@ static NTSTATUS make_graphics(void *p)
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
+                    if (!pipeline && is_transient_compiler_error(error)) {
+                        fprintf(stderr, "macbox_metal: compiler service interrupted; retrying render pipeline once\n");
+                        usleep(50000);
+                        error = nil;
+                        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
+                    }
                     if (pipeline) {
                         enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
                             [wa addRenderPipelineFunctionsWithDescriptor:d error:nil];
@@ -1880,6 +1902,12 @@ static NTSTATUS make_graphics(void *p)
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                    if (!pipeline && is_transient_compiler_error(error)) {
+                        fprintf(stderr, "macbox_metal: compiler service interrupted; retrying mesh pipeline once\n");
+                        usleep(50000);
+                        error = nil;
+                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                    }
                     if (pipeline) {
                         enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
                             [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
@@ -1912,6 +1940,12 @@ static NTSTATUS make_graphics(void *p)
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                    if (!pipeline && is_transient_compiler_error(error)) {
+                        fprintf(stderr, "macbox_metal: compiler service interrupted; retrying mesh pipeline once\n");
+                        usleep(50000);
+                        error = nil;
+                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                    }
                     if (pipeline) {
                         enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
                             [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
@@ -2328,7 +2362,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
 struct mfx_temporal_key {
     MTLPixelFormat color_fmt, depth_fmt, motion_fmt, reactive_fmt;
     NSUInteger in_w, in_h, out_w, out_h;
-    uint32_t cfg_flags;
+    uint64_t cfg_flags;
 };
 struct mfx_spatial_key {
     MTLPixelFormat color_fmt;
@@ -2655,9 +2689,9 @@ static NTSTATUS submit(void *p)
         u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
-        u64 st_bc = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
+        u64 st_bc = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
-        int depth_scratch_dirty = 0;
+        int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
         static int tbdr_pipeline = -1;
         if (tbdr_pipeline < 0) {
             const char *v = getenv("MACBOX_METAL_TBDR_PIPELINE");
@@ -2698,7 +2732,7 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; }
+            [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -2713,7 +2747,45 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
-            [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; }
+            [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
+#define FLUSH_RESIDENCY() do { \
+            os_unfair_lock_lock(&residency_lock); \
+            if (residency_added) { \
+                u64 _r0 = st_on ? now_ns() : 0; \
+                [residency commit]; \
+                if (st_on) st_rcom_ns += now_ns() - _r0; \
+                residency_added = 0; \
+                residency_removed = 0; \
+                st_rcom++; \
+            } \
+            os_unfair_lock_unlock(&residency_lock); \
+        } while (0)
+#define FLUSH_PRE_MFX() do { \
+            if (render || rfence_armed) { BLIT END_BLIT } \
+            else { END_COMPUTE END_BLIT END_RENDER } \
+            FLUSH_RESIDENCY(); \
+            if (cb_encoded) { \
+                id<MTLCommandBuffer> _pre_cb = commands; \
+                u64 _pre_ser = last_serial + 1; \
+                [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
+                    if (done.status == MTLCommandBufferStatusError && error_word) { \
+                        atomic_fetch_add(error_word, 1); \
+                        report_error(done, _pre_ser); \
+                    } \
+                    if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
+                        && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) { \
+                        u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9); \
+                        atomic_fetch_add(gpu_word, cb_ns); \
+                        if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns); \
+                    } \
+                }]; \
+                [_pre_cb commit]; \
+                commands = [queue commandBufferWithUnretainedReferences]; \
+                cb_encoded = 0; \
+                sub_cb_committed = 1; \
+                st_extra_cbs++; \
+            } \
+        } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
@@ -3284,6 +3356,7 @@ static NTSTATUS submit(void *p)
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
                 st_renc++;
+                cb_encoded = 1;
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 if (rfence_armed) {
@@ -3727,17 +3800,17 @@ static NTSTATUS submit(void *p)
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
                     int use_reactive = reactive_tex != nil && reactive_tex.width >= in_w && reactive_tex.height >= in_h;
-                    struct mfx_temporal_key want = {
-                        .color_fmt = color_view.pixelFormat,
-                        .depth_fmt = depth_tex.pixelFormat,
-                        .motion_fmt = motion_tex.pixelFormat,
-                        .reactive_fmt = use_reactive ? reactive_tex.pixelFormat : MTLPixelFormatInvalid,
-                        .in_w = color_view.width,
-                        .in_h = color_view.height,
-                        .out_w = out_w,
-                        .out_h = out_h,
-                        .cfg_flags = (uint32_t)((auto_exp ? 1u : 0u) | (disp_mv ? 2u : 0u) | (jit_mv ? 4u : 0u) | (dyn_res ? 8u : 0u) | (use_reactive ? 16u : 0u)),
-                    };
+                    struct mfx_temporal_key want;
+                    memset(&want, 0, sizeof(want));
+                    want.color_fmt = color_view.pixelFormat;
+                    want.depth_fmt = depth_tex.pixelFormat;
+                    want.motion_fmt = motion_tex.pixelFormat;
+                    want.reactive_fmt = use_reactive ? reactive_tex.pixelFormat : MTLPixelFormatInvalid;
+                    want.in_w = color_view.width;
+                    want.in_h = color_view.height;
+                    want.out_w = out_w;
+                    want.out_h = out_h;
+                    want.cfg_flags = (uint64_t)((auto_exp ? 1u : 0u) | (disp_mv ? 2u : 0u) | (jit_mv ? 4u : 0u) | (dyn_res ? 8u : 0u) | (use_reactive ? 16u : 0u));
                     int just_created = 0;
                     if (!mfx_temporal || memcmp(&mfx_temporal_k, &want, sizeof(want)) != 0) {
                         if (mfx_temporal) {
@@ -3755,6 +3828,7 @@ static NTSTATUS submit(void *p)
                         md.outputWidth = want.out_w;
                         md.outputHeight = want.out_h;
                         md.autoExposureEnabled = auto_exp ? YES : NO;
+                        md.requiresSynchronousInitialization = YES;
                         if (dyn_res) {
                             md.inputContentPropertiesEnabled = YES;
                             float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
@@ -3787,8 +3861,20 @@ static NTSTATUS submit(void *p)
                         }
                     }
                     if (mfx_temporal) {
+                        MTLTextureUsage req_reactive = 0;
+                        if (use_reactive) {
+                            if ([mfx_temporal respondsToSelector:@selector(reactiveMaskTextureUsage)]) {
+                                req_reactive = ((MTLTextureUsage (*)(id, SEL))objc_msgSend)(mfx_temporal, @selector(reactiveMaskTextureUsage));
+                            } else if ([mfx_temporal respondsToSelector:@selector(reactiveTextureUsage)]) {
+                                req_reactive = ((MTLTextureUsage (*)(id, SEL))objc_msgSend)(mfx_temporal, @selector(reactiveTextureUsage));
+                            }
+                        }
+                        int usage_ok = ((color_view.usage & mfx_temporal.colorTextureUsage) == mfx_temporal.colorTextureUsage)
+                            && ((depth_tex.usage & mfx_temporal.depthTextureUsage) == mfx_temporal.depthTextureUsage)
+                            && ((motion_tex.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage)
+                            && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
                         if (!cb_retain) cb_retain = [NSMutableArray new];
-                        id<MTLTexture> out_tex = ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain);
+                        id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
                             if (!auto_exp && exp_tex) {
@@ -3809,14 +3895,7 @@ static NTSTATUS submit(void *p)
                                     }
                                 }
                             }
-                            if (render || rfence_armed) {
-                                BLIT
-                                END_BLIT
-                            } else {
-                                END_COMPUTE
-                                END_BLIT
-                                END_RENDER
-                            }
+                            FLUSH_PRE_MFX();
                             mfx_temporal.colorTexture = color_view;
                             mfx_temporal.depthTexture = depth_tex;
                             mfx_temporal.motionTexture = motion_tex;
@@ -3833,7 +3912,30 @@ static NTSTATUS submit(void *p)
                             mfx_temporal.preExposure = (isfinite(pre_exp) && pre_exp > 0.0f) ? pre_exp : 1.0f;
                             mfx_temporal.reset = (reset || just_created) ? YES : NO;
                             mfx_temporal.fence = fence;
-                            [mfx_temporal encodeToCommandBuffer:commands];
+                            // Encode MetalFX into its own retained command buffer so MetalFX's
+                            // internal resources, ANE handoff, and completion handler are isolated
+                            // from the title's unretained multi-pass command buffers.
+                            id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                if (done.status == MTLCommandBufferStatusError) {
+                                    if (error_word) atomic_fetch_add(error_word, 1);
+                                    static _Atomic u64 mfx_err_said;
+                                    if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
+                                        say_memory("a MetalFX temporal GPU error");
+                                        fprintf(stderr, "macbox_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
+                                                (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                                    }
+                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
+                                           && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
+                                    u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
+                                    atomic_fetch_add(gpu_word, cb_ns);
+                                    if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                }
+                            }];
+                            [mfx_cb commit];
+                            sub_cb_committed = 1;
+                            st_extra_cbs++;
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -3859,14 +3961,14 @@ static NTSTATUS submit(void *p)
                     MTLFXSpatialScalerColorProcessingMode cm = (uflags & 1ull)
                         ? MTLFXSpatialScalerColorProcessingModeHDR
                         : MTLFXSpatialScalerColorProcessingModePerceptual;
-                    struct mfx_spatial_key want = {
-                        .color_fmt = color_view.pixelFormat,
-                        .in_w = color_view.width,
-                        .in_h = color_view.height,
-                        .out_w = out_w,
-                        .out_h = out_h,
-                        .mode = cm,
-                    };
+                    struct mfx_spatial_key want;
+                    memset(&want, 0, sizeof(want));
+                    want.color_fmt = color_view.pixelFormat;
+                    want.in_w = color_view.width;
+                    want.in_h = color_view.height;
+                    want.out_w = out_w;
+                    want.out_h = out_h;
+                    want.mode = cm;
                     if (!mfx_spatial || memcmp(&mfx_spatial_k, &want, sizeof(want)) != 0) {
                         if (mfx_spatial) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -3884,24 +3986,37 @@ static NTSTATUS submit(void *p)
                         mfx_spatial = [sd newSpatialScalerWithDevice:device];
                         if (mfx_spatial) mfx_spatial_k = want;
                     }
-                    if (mfx_spatial) {
+                    if (mfx_spatial && (color_view.usage & mfx_spatial.colorTextureUsage) == mfx_spatial.colorTextureUsage) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         id<MTLTexture> out_tex = ensure_mfx_out(out_w, out_h, mfx_spatial.outputTextureUsage, cb_retain);
                         if (out_tex) {
-                            if (render || rfence_armed) {
-                                BLIT
-                                END_BLIT
-                            } else {
-                                END_COMPUTE
-                                END_BLIT
-                                END_RENDER
-                            }
+                            FLUSH_PRE_MFX();
                             mfx_spatial.colorTexture = color_view;
                             mfx_spatial.outputTexture = out_tex;
                             mfx_spatial.inputContentWidth = in_w;
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = fence;
-                            [mfx_spatial encodeToCommandBuffer:commands];
+                            id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                if (done.status == MTLCommandBufferStatusError) {
+                                    if (error_word) atomic_fetch_add(error_word, 1);
+                                    static _Atomic u64 mfx_sp_err_said;
+                                    if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
+                                        say_memory("a MetalFX spatial GPU error");
+                                        fprintf(stderr, "macbox_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
+                                                (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                                    }
+                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
+                                           && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
+                                    u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
+                                    atomic_fetch_add(gpu_word, cb_ns);
+                                    if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                }
+                            }];
+                            [mfx_cb commit];
+                            sub_cb_committed = 1;
+                            st_extra_cbs++;
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
@@ -4022,29 +4137,32 @@ static NTSTATUS submit(void *p)
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
+#undef FLUSH_PRE_MFX
+#undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
-            rfence_armed = saved_rfence_armed;
-            render_barrier_pending = saved_render_barrier;
+            if (!sub_cb_committed) {
+                rfence_armed = saved_rfence_armed;
+                render_barrier_pending = saved_render_barrier;
+            }
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
-        u64 st_rcom_ns = 0;
         os_unfair_lock_lock(&residency_lock);
         if (residency_added) {
             u64 r0 = st_on ? now_ns() : 0;
             [residency commit];
-            if (st_on) st_rcom_ns = now_ns() - r0;
+            if (st_on) st_rcom_ns += now_ns() - r0;
             residency_added = 0;
             residency_removed = 0;
             st_rcom++;
         }
         os_unfair_lock_unlock(&residency_lock);
         if (st_on) {
-            gstats.cbs++;
+            gstats.cbs += 1 + st_extra_cbs;
             gstats.words += a->words;
             gstats.tlab_bytes += tlab_used;
             gstats.compute_enc += st_cenc;

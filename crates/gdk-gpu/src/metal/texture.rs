@@ -22,12 +22,14 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rayon::prelude::*;
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-
 use super::format::{self, mtl};
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
+
+mod staging;
+use staging::StagingBatch;
+pub(crate) use staging::Staging;
 
 /// `D3D12_RESOURCE_FLAGS` the texture's uses come from.
 const RENDER_TARGET: u32 = 1;
@@ -516,8 +518,9 @@ pub(crate) fn take_upload_stats(frames: f64) -> String {
     let untrk_n = UP_UNTRACKED_N.swap(0, Ordering::Relaxed) as f64 / f;
     let cmds = UP_CMDS_N.swap(0, Ordering::Relaxed) as f64 / f;
     let kib = UP_BYTES_N.swap(0, Ordering::Relaxed) as f64 / 1024.0 / f;
+    let pool = staging::stats();
     format!(
-        "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB)"
+        "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB) {pool}"
     )
 }
 
@@ -1153,144 +1156,6 @@ pub(crate) fn note_unordered(t: &MetalTexture) {
 pub(crate) fn note_target(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
 }
-
-/// Standard pooled staging chunk size (8 MiB) and maximum chunks retained
-/// in the free pool (128 MiB across parallel detile workers). Chunks are
-/// suballocated from Metal's shared `buf_heaps` (`make_buffer`), avoiding
-/// per-upload `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
-const CHUNK_BYTES: usize = 8 << 20;
-const MAX_POOLED_CHUNKS: usize = 16;
-
-struct RawChunk {
-    at: *mut u8,
-    len: usize,
-    handle: Handle,
-    /// True if `at` came from `VirtualAlloc` (must be freed on drop); false
-    /// when backed by `m.make_buffer` (owned by the Metal buffer).
-    virtual_alloc: bool,
-}
-
-// SAFETY: plain memory of ours and a retained Metal buffer.
-unsafe impl Send for RawChunk {}
-// SAFETY: as above.
-unsafe impl Sync for RawChunk {}
-
-static FREE_CHUNKS: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
-
-struct StagingChunk {
-    raw: Option<RawChunk>,
-}
-
-impl StagingChunk {
-    fn acquire(min_bytes: usize) -> Option<Self> {
-        let size = if min_bytes <= CHUNK_BYTES {
-            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                return Some(Self { raw: Some(raw) });
-            }
-            CHUNK_BYTES
-        } else {
-            min_bytes.next_multiple_of(1 << 16)
-        };
-        let m = super::metal()?;
-        if let Some(b) = m.new_buffer_unzeroed(size) {
-            return Some(Self {
-                raw: Some(RawChunk { at: b.cpu as *mut u8, len: size, handle: b.handle, virtual_alloc: false }),
-            });
-        }
-        // SAFETY: fallback allocation of ours.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
-        if at.is_null() {
-            return None;
-        }
-        let Some(w) = m.wrap(at, size) else {
-            // SAFETY: ours, unused.
-            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
-            return None;
-        };
-        Some(Self { raw: Some(RawChunk { at, len: size, handle: w.handle, virtual_alloc: true }) })
-    }
-
-    fn raw(&self) -> &RawChunk {
-        self.raw.as_ref().expect("live staging chunk")
-    }
-}
-
-impl Drop for StagingChunk {
-    fn drop(&mut self) {
-        let Some(raw) = self.raw.take() else { return };
-        if raw.len == CHUNK_BYTES {
-            let mut pool = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < MAX_POOLED_CHUNKS {
-                pool.push(raw);
-                return;
-            }
-        }
-        if let Some(m) = super::metal() {
-            m.release(raw.handle);
-        }
-        if raw.virtual_alloc {
-            // SAFETY: ours, no longer read by the GPU.
-            unsafe { VirtualFree(raw.at.cast(), 0, MEM_RELEASE) };
-        }
-    }
-}
-
-#[derive(Default)]
-struct StagingBatch {
-    done: Vec<StagingChunk>,
-    current: Option<(StagingChunk, usize)>,
-}
-
-impl StagingBatch {
-    fn alloc(&mut self, bytes: usize) -> Option<(Handle, u64, *mut u8, usize)> {
-        let aligned = bytes.next_multiple_of(256).max(256);
-        let need_new = match &self.current {
-            Some((chunk, used)) => used.checked_add(aligned).is_none_or(|end| end > chunk.raw().len),
-            None => true,
-        };
-        if need_new {
-            if let Some((old, _)) = self.current.take() {
-                self.done.push(old);
-            }
-            let chunk = StagingChunk::acquire(aligned)?;
-            self.current = Some((chunk, 0));
-        }
-        let (chunk, used) = self.current.as_mut()?;
-        let offset = *used;
-        *used += aligned;
-        let raw = chunk.raw();
-        // SAFETY: `offset + bytes <= offset + aligned <= raw.len`.
-        let ptr = unsafe { raw.at.add(offset) };
-        Some((raw.handle, offset as u64, ptr, offset))
-    }
-
-    fn rewind(&mut self, prev_used: usize) {
-        if let Some((_, used)) = self.current.as_mut() {
-            *used = prev_used;
-        }
-    }
-
-    fn finish(mut self) -> Option<Staging> {
-        if let Some((chunk, used)) = self.current.take() {
-            if used > 0 {
-                self.done.push(chunk);
-            }
-        }
-        (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
-    }
-}
-
-/// Staging memory of ours holding detiled texels, wrapped for the GPU;
-/// returned to the pool (or freed) when dropped, which must come after the
-/// GPU copied from it.
-pub(crate) struct Staging {
-    _chunks: Vec<StagingChunk>,
-}
-
-// SAFETY: plain memory of ours and retained Metal buffers.
-unsafe impl Send for Staging {}
-// SAFETY: as above.
-unsafe impl Sync for Staging {}
 
 thread_local! {
     /// Reusable tiled-read scratch buffer to avoid allocating/zeroing per texture.
@@ -2176,6 +2041,8 @@ mod tests {
 
     #[test]
     fn bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
         let name = "bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails";
         let Some(m) = super::super::metal() else {
             println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");

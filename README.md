@@ -6,15 +6,15 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 
 ## Quick Start (macOS Apple Silicon)
 
-Requires an Apple Silicon Mac on macOS 15+ with Rosetta 2 (`softwareupdate --install-rosetta`), Xcode Command Line Tools, Homebrew, and Apple's Game Porting Toolkit `.dmg` in `~/Downloads`.
+Requires an Apple Silicon Mac on macOS 15+ with Rosetta 2 (`softwareupdate --install-rosetta`), Xcode Command Line Tools, Homebrew, and Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) (provides `D3DMetal.framework` and `libmetalirconverter.dylib`).
 
 ### 1. Build the runtime and toolchain
 
 ```bash
-./setup.sh
+GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```
 
-Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` / `libmetalirconverter.dylib`, compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
+Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` / `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
 ### 2. Run a title
 

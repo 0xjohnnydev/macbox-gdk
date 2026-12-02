@@ -557,11 +557,11 @@ pub(crate) fn take_upload_stats(frames: f64) -> String {
 /// in turn whose checksum changed; the staging memory to keep until the GPU
 /// has run it.
 /// Phase 1 (single-threaded): attach trackers and take dirty pages in one
-/// batched `Tracked::take_many` hold when allowed so hundreds of dirty
+/// batched `Tracked::take_many` hold so hundreds of dirty
 /// textures sharing pages do not contend on `GUARDS` one by one.
 fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, record_stats: bool) -> Vec<DirtyWork> {
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
-    if crate::watch::take_many_allowed() && todo.len() >= 2 {
+    if todo.len() >= 2 {
         struct PendingTracked {
             tex: Arc<MetalTexture>,
             memory: usize,

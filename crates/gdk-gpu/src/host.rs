@@ -5373,7 +5373,7 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         // mac (`MACBOX_PREP_FLUSH`): in two phases (`crate::prep_cut`).
-        let two_phase = crate::prep_cut::flush() && !self.early && crate::watch::take_many_allowed();
+        let two_phase = crate::prep_cut::flush() && !self.early;
         if two_phase
             || crate::shadow::parallel_copies_enabled()
                 && work.len() >= 2

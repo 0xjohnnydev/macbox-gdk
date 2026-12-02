@@ -393,18 +393,30 @@ impl MetalHeap {
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
         let mut changed = Vec::new();
+        let step_u = step as usize;
         for &(first, last) in ranges {
             let end = last.min(self.count);
-            for idx in first..end {
-                let handle = start + u64::from(idx) * step;
-                // SAFETY: caller verified the region containing `handle` is mapped.
-                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                let key = u64::from(generation) << 32 | u64::from(i);
-                let cur = self.keys[idx as usize].load(Ordering::Acquire);
-                if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
-                    continue;
+            if first >= end {
+                continue;
+            }
+            let keys = &self.keys[first as usize..end as usize];
+            let mut ptr = (start + u64::from(first) * step) as *const u8;
+            for (off, slot_key) in keys.iter().enumerate() {
+                // SAFETY: caller verified the region containing `[first, end)` is mapped,
+                // and every descriptor slot is at least 16 bytes (tag at +0, [i, gen] at +4..+12).
+                let tag = unsafe { ptr.cast::<u32>().read_unaligned() };
+                let expected = if tag == VIEW_TAG {
+                    // SAFETY: within the mapped descriptor slot (`+4..+12`); little-endian
+                    // `[i: u32, generation: u32]` equals `u64::from(gen) << 32 | u64::from(i)`.
+                    unsafe { ptr.add(4).cast::<u64>().read_unaligned() }
+                } else {
+                    0
+                };
+                if slot_key.load(Ordering::Relaxed) != expected {
+                    changed.push((first + off as u32, ptr as u64));
                 }
-                changed.push((idx, handle));
+                // SAFETY: advancing across slots in `[first, end)`.
+                ptr = unsafe { ptr.add(step_u) };
             }
         }
         if changed.is_empty() {

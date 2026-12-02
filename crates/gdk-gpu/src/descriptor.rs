@@ -425,6 +425,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     let mut ranges: Vec<(u32, u32)> = Vec::new();
                     let mut reg_end = 0u64;
                     let mut reg_ok = false;
+                    let mut slots_n = 0u64;
                     for (from, to) in runs {
                         let (from, to) = (from as u64, to as u64);
                         let mut at = from;
@@ -441,6 +442,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                     .div_ceil(step)
                                     .min(u64::from(heap.desc.count));
                                 if first < last {
+                                    slots_n += last - first;
                                     let mut c = first as u32;
                                     let end_u = last as u32;
                                     while c < end_u {
@@ -453,7 +455,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             at = seg_end.max(at + 1);
                         }
                     }
-                    if ranges.len() >= 4 {
+                    if slots_n >= 8192 && ranges.len() >= 4 {
                         use rayon::prelude::*;
                         let workers = rayon::current_num_threads().clamp(1, 6);
                         let chunk = ranges.len().div_ceil(workers);

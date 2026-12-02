@@ -69,6 +69,12 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
+/// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
+static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn working_set() -> u64 {
+    WORKING_SET.load(Ordering::Relaxed)
+}
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
@@ -90,6 +96,7 @@ fn make() -> Result<Metal, String> {
     if init.ok == 0 {
         return Err(bridge::text(&init.err));
     }
+    WORKING_SET.store(init.working_set, Ordering::Relaxed);
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
     let calls = 10_000u32;
@@ -484,6 +491,7 @@ impl Metal {
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            crate::nmt_pages::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),

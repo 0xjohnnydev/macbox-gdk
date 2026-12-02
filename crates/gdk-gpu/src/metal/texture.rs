@@ -208,16 +208,28 @@ pub(crate) fn forget_at(memory: u64) {
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
-    const UNUSED_HIGH: u64 = 256 << 20;
-    const UNUSED_LOW: u64 = 64 << 20;
-    const TOTAL_HIGH: u64 = 3 << 30;
-    const MIN_AGE: u64 = 30;
+    // Size the texture cache budget from the GPU's recommended working set so
+    // large unified-memory Macs keep streamed textures warm instead of
+    // panic-evicting unused textures during loading and camera movement.
+    let ws = super::working_set();
+    let (unused_high, unused_low, total_high, hard_high) = if ws > 0 {
+        let uh = (ws / 6).clamp(1 << 30, 8 << 30);
+        let ul = uh / 2;
+        let th = (ws * 3 / 8).clamp(4 << 30, 20 << 30);
+        let hh = (ws * 5 / 8).max(th);
+        (uh, ul, th, hh)
+    } else {
+        let th: u64 = match crate::console::current() {
+            crate::console::Console::SeriesX => 12 << 30,
+            crate::console::Console::SeriesS => 8 << 30,
+        };
+        (2 << 30, 1 << 30, th, th.saturating_add(4 << 30))
+    };
     let (live_b, unused_b, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_ref() else { return };
         let (mut lb, mut ub) = (0u64, 0u64);
-        let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        for (&k, t) in m {
+        for t in m.values() {
             if t.target {
                 continue;
             }
@@ -225,15 +237,32 @@ pub(crate) fn evict_unused(frame: u64) {
                 lb += t.est_bytes;
             } else {
                 ub += t.est_bytes;
-                let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= MIN_AGE {
-                    cands.push((lu, k, t.memory, t.est_bytes));
-                }
+            }
+        }
+        let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
+        if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
+            return;
+        }
+        let min_age: u64 = if lb + ub > total_high { 120 } else { 600 };
+        let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
+        for (&k, t) in m {
+            if t.target || t.live_slots.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            let lu = t.last_used.load(Ordering::Relaxed);
+            if frame.saturating_sub(lu) >= min_age {
+                cands.push((lu, k, t.memory, t.est_bytes));
             }
         }
         (lb, ub, cands)
     };
-    if (unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH) && !cands.is_empty() {
+    let over_hard = live_b + unused_b > hard_high;
+    let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
+    let min_age: u64 = if live_b + unused_b > total_high { 120 } else { 600 };
+    // Spread normal LRU trimming across calls so releasing thousands of cold
+    // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
+    let max_evict = if over_hard { usize::MAX } else { 256 };
+    if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
@@ -242,13 +271,16 @@ pub(crate) fn evict_unused(frame: u64) {
             let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
                 for (_, k, mem, sz) in cands {
-                    if rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH {
+                    if evicted.len() >= max_evict
+                        || rem_unused <= unused_floor
+                        || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
+                    {
                         break;
                     }
                     let ok = m.get(&k).is_some_and(|t| {
                         !t.target
                             && t.live_slots.load(Ordering::Acquire) == 0
-                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
+                            && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         rem_unused = rem_unused.saturating_sub(sz);
@@ -500,17 +532,110 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     for t in to_detach {
         t.detach_tracked();
     }
-    // Phase 1 (single-threaded): attach trackers and take dirty pages without
-    // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
+    // Phase 1 (single-threaded): attach trackers and take dirty pages in one
+    // batched `Tracked::take_many` hold when allowed so hundreds of dirty
+    // textures sharing pages do not contend on `GUARDS` one by one.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
-    for t in todo {
-        if let Some(dw) = t.take_dirty(frame) {
-            work.push(dw);
+    if crate::watch::take_many_allowed() && todo.len() >= 2 {
+        struct PendingTracked {
+            tex: Arc<MetalTexture>,
+            memory: usize,
+            len: usize,
+            tried: bool,
+            mip_needed: bool,
+        }
+        let mut pending: Vec<PendingTracked> = Vec::with_capacity(todo.len());
+        for t in todo {
+            if t.target || t.gpu_written.load(Ordering::Relaxed) {
+                continue;
+            }
+            let prev_frame = t.checked.swap(frame, Ordering::Relaxed);
+            if prev_frame == frame {
+                continue;
+            }
+            let Some(layout) = t.layout.as_ref() else { continue };
+            let (memory, len) = (t.memory, layout.size as usize);
+            if len == 0 {
+                continue;
+            }
+            let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { t.depth_or_layers };
+            let mips = t.mips.min(layout.mips.len() as u32);
+            if slices.saturating_mul(mips) == 0 {
+                continue;
+            }
+            let tried = t.tried.load(Ordering::Relaxed);
+            let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
+            if t.ensure_tracked() {
+                if t.uploading.swap(true, Ordering::Acquire) {
+                    if mip_needed {
+                        t.needs_mip_upload.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+                pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed });
+            } else {
+                let sum = sampled_sum(memory, len);
+                if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
+                    continue;
+                }
+                if t.uploading.swap(true, Ordering::Acquire) {
+                    if mip_needed {
+                        t.needs_mip_upload.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+                work.push(DirtyWork { tex: t, tracked: false, tried, copy: Vec::new(), zero: Vec::new(), sum });
+            }
+        }
+        if !pending.is_empty() {
+            let mut active: Vec<(usize, std::sync::MutexGuard<'_, Option<crate::watch::Tracked>>)> =
+                Vec::with_capacity(pending.len());
+            for (idx, item) in pending.iter().enumerate() {
+                let g = item.tex.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                let keep = match g.as_ref() {
+                    Some(tr) => !(item.tried && !item.mip_needed && tr.clean()),
+                    None => false,
+                };
+                if keep {
+                    active.push((idx, g));
+                } else {
+                    drop(g);
+                    item.tex.uploading.store(false, Ordering::Release);
+                }
+            }
+            let taken = if !active.is_empty() {
+                let reqs: Vec<(&crate::watch::Tracked, usize, usize)> = active
+                    .iter()
+                    .map(|(idx, g)| {
+                        let item = &pending[*idx];
+                        (g.as_ref().unwrap(), item.memory, item.memory + item.len)
+                    })
+                    .collect();
+                crate::watch::Tracked::take_many(&reqs)
+            } else {
+                Vec::new()
+            };
+            let active_indices: Vec<usize> = active.into_iter().map(|(idx, _)| idx).collect();
+            let mut slots: Vec<Option<PendingTracked>> = pending.into_iter().map(Some).collect();
+            for (idx, (copy, zero)) in active_indices.into_iter().zip(taken) {
+                let item = slots[idx].take().unwrap();
+                if item.tried && !item.mip_needed && copy.is_empty() && zero.is_empty() {
+                    item.tex.uploading.store(false, Ordering::Release);
+                    continue;
+                }
+                work.push(DirtyWork { tex: item.tex, tracked: true, tried: item.tried, copy, zero, sum: 0 });
+            }
+        }
+    } else {
+        for t in todo {
+            if let Some(dw) = t.take_dirty(frame) {
+                work.push(dw);
+            }
         }
     }
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
-    let stagings: Vec<Staging> = if work.is_empty() {
+    if work.is_empty() {
         Vec::new()
     } else if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
@@ -569,8 +694,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
         batch.finish().into_iter().collect()
-    };
-    stagings
+    }
 }
 
 #[cfg(test)]

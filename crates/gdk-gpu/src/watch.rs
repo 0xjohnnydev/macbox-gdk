@@ -1037,6 +1037,24 @@ pub(crate) fn take_many_allowed() -> bool {
         && !crate::nmt_pages::counting()
 }
 
+/// Queries Windows for the runtime region ends of `unknown` (sorted, deduped
+/// page numbers) outside `GUARDS` so `protect_asked` and `guard_aliases` do
+/// not stall write faults on `VirtualQuery` / `GetWriteWatch` calls.
+fn ask_outside(unknown: &[usize]) -> Vec<(usize, Option<usize>)> {
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    let mut run_ends = vec![0; unknown.len()];
+    for i in (0..unknown.len()).rev() {
+        run_ends[i] = match unknown.get(i + 1) {
+            Some(&next) if next == unknown[i] + 1 => run_ends[i + 1],
+            _ => unknown[i] + 1,
+        };
+    }
+    let mut regions = RuntimeRegions::default();
+    unknown.iter().zip(run_ends).map(|(&p, end)| (p, regions.region(p, end))).collect()
+}
+
 /// The byte runs of `pages` (sorted page numbers) cut to `[from, to)`:
 /// those to copy, and those on `unmapped` pages (nothing mapped: zeros).
 fn split_runs(pages: &[usize], from: usize, to: usize, unmapped: &[usize]) -> (Runs, Runs) {
@@ -1278,7 +1296,7 @@ impl Tracked {
     pub(crate) fn take_many(reqs: &[(&Tracked, usize, usize)]) -> Vec<(Runs, Runs)> {
         /// Pages guarded in one hold at most: a title thread's write fault
         /// waits for the hold.
-        const HOLD_PAGES: usize = 1024;
+        const HOLD_PAGES: usize = 128;
         let mut out: Vec<(Runs, Runs)> = Vec::with_capacity(reqs.len());
         // Per request: its range in its tracker, its changed pages, and the
         // whole pages of them to guard.
@@ -1302,6 +1320,8 @@ impl Tracked {
             asked.push((from, to, pages, whole));
         }
         let mut unmapped: Vec<usize> = Vec::new();
+        let use_locks = crate::nmt_copies::locks();
+        let vetted = vetted_pages();
         let mut i = 0;
         while i < reqs.len() {
             // The requests of this hold.
@@ -1319,13 +1339,55 @@ impl Tracked {
             all.sort_unstable();
             all.dedup();
             crate::prep_cut::add(crate::prep_cut::C::PagesJoined, all.len() as u64);
+            let pre_asked = if use_locks {
+                let mut unknown: Vec<usize> = {
+                    let g = guards_read();
+                    let guarded = |p: &usize| g.protected.contains(p);
+                    let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
+                    let all_guarded = !OPENED.load(Ordering::Acquire)
+                        && all.iter().all(|p| {
+                            guarded(p)
+                                && !busy(p)
+                                && g.alias_of.get(p).is_none_or(|o| o.iter().all(|a| guarded(a) && !busy(a)))
+                        });
+                    if all_guarded {
+                        for (k, (_, _, _, whole)) in asked.iter().enumerate().take(i).skip(first) {
+                            if whole.is_empty() {
+                                continue;
+                            }
+                            let t = reqs[k].0;
+                            let mut changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                            for &page in whole {
+                                changed.remove(&page);
+                                t.changed.taken(page);
+                            }
+                            set_dirty(t.changed.2, !changed.is_empty());
+                        }
+                        crate::nmt_copies::add(crate::nmt_copies::C::ReadTakes, 1);
+                        continue;
+                    }
+                    let need_ask = |p: &usize| !guarded(p) && !(vetted && g.vetted.contains_key(p));
+                    all.iter()
+                        .copied()
+                        .chain(all.iter().flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied()))
+                        .filter(need_ask)
+                        .collect()
+                };
+                crate::nmt_copies::add(crate::nmt_copies::C::SentOn, 1);
+                unknown.sort_unstable();
+                unknown.dedup();
+                crate::nmt_copies::add(crate::nmt_copies::C::AskedOutside, unknown.len() as u64);
+                ask_outside(&unknown)
+            } else {
+                Vec::new()
+            };
             crate::prep_cut::add(crate::prep_cut::C::Holds, 1);
             crate::nmt_copies::add(crate::nmt_copies::C::WriteTakes, 1);
             let mut g = guards();
             let others = aliases(&g, &all);
-            let unguarded = guard_aliases(&mut g, &others, &[]);
+            let unguarded = guard_aliases(&mut g, &others, &pre_asked);
             all.retain(|p| !unguarded.contains(p));
-            let taken = protect_asked(&mut g, &all, &mut unmapped, &[]);
+            let taken = protect_asked(&mut g, &all, &mut unmapped, &pre_asked);
             // `protect_asked` goes through the pages in order.
             debug_assert!(taken.is_sorted());
             for (k, (_, _, _, whole)) in asked.iter().enumerate().take(i).skip(first) {
@@ -1482,17 +1544,7 @@ impl Tracked {
         unknown.sort_unstable();
         unknown.dedup();
         add(C::AskedOutside, unknown.len() as u64);
-        // Where the run of consecutive pages each page starts ends, as
-        // [`protect_asked`] works it out.
-        let mut run_ends = vec![0; unknown.len()];
-        for i in (0..unknown.len()).rev() {
-            run_ends[i] = match unknown.get(i + 1) {
-                Some(&next) if next == unknown[i] + 1 => run_ends[i + 1],
-                _ => unknown[i] + 1,
-            };
-        }
-        let mut regions = RuntimeRegions::default();
-        Err(unknown.iter().zip(run_ends).map(|(&p, end)| (p, regions.region(p, end))).collect())
+        Err(ask_outside(&unknown))
     }
 
     /// Whether page `page` (a page number) changed since it was taken.

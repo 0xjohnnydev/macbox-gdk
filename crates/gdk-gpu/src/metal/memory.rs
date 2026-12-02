@@ -1076,7 +1076,7 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame.is_multiple_of(15) && frame > 0 {
+    if frame.is_multiple_of(30) && frame > 0 {
         super::texture::evict_unused(frame);
     }
     let Some(m) = super::metal() else { return };

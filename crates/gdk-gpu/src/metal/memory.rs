@@ -225,6 +225,31 @@ pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
     (at < end).then_some(end)
 }
 
+/// A live wrap near an address no wrap holds: its start, its length, and the
+/// gap in bytes between it and that address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Neighbour {
+    pub(crate) base: usize,
+    pub(crate) len: usize,
+    pub(crate) distance: usize,
+}
+
+/// The nearest live wraps wholly below and wholly above `va` (diagnostics for
+/// views refused outside any wrap).
+pub(crate) fn wrap_neighbours(va: usize) -> (Option<Neighbour>, Option<Neighbour>) {
+    neighbours_in(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), va)
+}
+
+fn neighbours_in(map: &BTreeMap<usize, Wrap>, va: usize) -> (Option<Neighbour>, Option<Neighbour>) {
+    let below = map.range(..=va).next_back().map(|(&base, w)| Neighbour {
+        base,
+        len: w.len,
+        distance: va.saturating_sub(base.saturating_add(w.len)),
+    });
+    let above = map.range(va.saturating_add(1)..).next().map(|(&base, w)| Neighbour { base, len: w.len, distance: base - va });
+    (below, above)
+}
+
 /// Where title address `va` (`len` bytes from it) is now, for a recorded
 /// command submitted again (`stream::Stream::resolved`): its buffer, the
 /// offset in it, the GPU address, and its page-table id; memory no wrap
@@ -2005,6 +2030,20 @@ pub(crate) fn debug_stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbours_of_an_unwrapped_address_are_the_closest_wraps_either_side() {
+        let m = map(&[(0x1000, 0x1000, 0), (0x8000, 0x2000, 0), (0x20000, 0x1000, 0)]);
+        let (below, above) = neighbours_in(&m, 0xc000);
+        assert_eq!(below, Some(Neighbour { base: 0x8000, len: 0x2000, distance: 0x2000 }));
+        assert_eq!(above, Some(Neighbour { base: 0x20000, len: 0x1000, distance: 0x14000 }));
+        // Right past a wrap's end: distance 0 below.
+        assert_eq!(neighbours_in(&m, 0x2000).0, Some(Neighbour { base: 0x1000, len: 0x1000, distance: 0 }));
+        // Before every wrap and after every wrap.
+        assert_eq!(neighbours_in(&m, 0x10), (None, Some(Neighbour { base: 0x1000, len: 0x1000, distance: 0xff0 })));
+        assert_eq!(neighbours_in(&m, 0x30000), (Some(Neighbour { base: 0x20000, len: 0x1000, distance: 0xf000 }), None));
+        assert_eq!(neighbours_in(&BTreeMap::new(), 0x1000), (None, None));
+    }
 
     fn map(wraps: &[(usize, usize, u64)]) -> BTreeMap<usize, Wrap> {
         wraps

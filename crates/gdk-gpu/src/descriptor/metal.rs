@@ -1956,7 +1956,18 @@ fn typed_view(
         if address >= 0x10000 {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-                tracing::warn!(address = format_args!("{address:#x}"), size, dxgi, "metal: a typed view outside any wrap");
+                let (below, above) = crate::metal::memory::wrap_neighbours(address as usize);
+                let fmt = |n: Option<crate::metal::memory::Neighbour>| {
+                    n.map_or_else(|| "none".to_owned(), |n| format!("base={:#x} size={:#x} distance={:#x}", n.base, n.len, n.distance))
+                };
+                tracing::warn!(
+                    address = format_args!("{address:#x}"),
+                    size,
+                    dxgi,
+                    wrap_below = %fmt(below),
+                    wrap_above = %fmt(above),
+                    "metal: a typed view outside any wrap"
+                );
             }
         }
         return Err(3);

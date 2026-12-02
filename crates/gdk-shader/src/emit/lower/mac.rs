@@ -80,13 +80,13 @@
 //!      texel's high dword ends at least there, so the texel ends above
 //!      the lane's value: the value is not the maximum and is not missed.
 //!   4. Every other lane runs the lock loop as before.
-//!   The low dword is not compared: by 2 it may belong to an older value
-//!   than the high dword read with it. Equal high dwords take the lock.
-//!   (In the title the high dword looks like the fragment's depth and the
-//!   low one like two packed 16-bit values, `internal notes`.) Other writers than
-//!   maxima on the same image in the same pass would void 1; the title's
-//!   64-bit atomics are all `umax`, and no program with one stores to an
-//!   image.
+//!    The low dword is not compared: by 2 it may belong to an older value
+//!    than the high dword read with it. Equal high dwords take the lock.
+//!    (In the title the high dword looks like the fragment's depth and the
+//!    low one like two packed 16-bit values, `internal notes`.) Other writers than
+//!    maxima on the same image in the same pass would void 1; the title's
+//!    64-bit atomics are all `umax`, and no program with one stores to an
+//!    image.
 //!
 //! Descriptor dwords read as data ([`Mac::descriptor_as_data`],
 //! `emit::Options::descriptor_as_data`; in the macOS port:: a

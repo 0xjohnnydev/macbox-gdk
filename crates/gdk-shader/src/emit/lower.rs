@@ -125,7 +125,7 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub wave_ops: bool,
     /// Whether it declares rasterizer-ordered views.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub rovs: bool,
     /// Whether it forces the early depth-stencil test (`mac`).
     #[cfg(test)]
@@ -239,23 +239,9 @@ thread_local! {
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Tests (mac, the marks census): the read marks this thread's
-    /// translations wrote, by what their heap index is made of
-    /// ([`super::bitcode::MadeOf`], in its order), then the write marks,
-    /// then the read marks left out as set already in the same block, then
-    /// those left to the host (both with host read marks). Counted per
-    /// lowering attempt;
-    /// [`take_mark_sites`] clears them.
-    pub(crate) static MARK_SITES: std::cell::Cell<[u32; 7]> = const { std::cell::Cell::new([0; 7]) };
     /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
     /// other kinds shown so far on this thread.
     pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Tests (mac): [`MARK_SITES`] since the last call, cleared.
-#[cfg(test)]
-pub(crate) fn take_mark_sites() -> [u32; 7] {
-    MARK_SITES.with(|m| m.replace([0; 7]))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -277,10 +263,9 @@ pub(crate) fn lower_with(
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
         #[cfg(test)]
         let kept = fresh.as_ref().unwrap_or(&kept);
-        // Tests: the marks census counts the last attempt's marks.
-        #[cfg(test)]
-        MARK_SITES.set([0; 7]);
-        match Lower::new(parts, &bad, keep, &kept, lockstep).run() {
+        #[cfg(not(test))]
+        let kept = &kept;
+        match Lower::new(parts, &bad, keep, kept, lockstep).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
@@ -1974,7 +1959,7 @@ impl<'a> Lower<'a> {
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             rovs: self.s.flags & flags::ROVS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
@@ -5513,12 +5498,6 @@ impl<'a> Lower<'a> {
         let Some(&index) = self.s.view_index.get(&h) else {
             return;
         };
-        #[cfg(test)]
-        MARK_SITES.with(|m| {
-            let mut x = m.get();
-            x[4] += 1;
-            m.set(x);
-        });
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let table = self.s.view_marks_handle();
         let c = self.cur;
@@ -9454,11 +9433,6 @@ impl<'a> Lower<'a> {
                 MARK_SHOWN.set(MARK_SHOWN.get() + 1);
                 eprintln!("marks census: other index {}", self.s.m.describe(index, std::env::var("MARKS_CENSUS_SHOW").ok().and_then(|d| d.parse().ok()).unwrap_or(7)));
             }
-            MARK_SITES.with(|m| {
-                let mut x = m.get();
-                x[made] += 1;
-                m.set(x);
-            });
         }
         // Mac (prep115): an index made of user data, constants and title
         // memory the draw names (root constant buffers, heap buffer views)
@@ -9472,11 +9446,6 @@ impl<'a> Lower<'a> {
         {
             #[cfg(test)]
             {
-                MARK_SITES.with(|m| {
-                    let mut x = m.get();
-                    x[6] += 1;
-                    m.set(x);
-                });
                 if MARK_SHOWN.get() < 3 && std::env::var_os("MARKS_CENSUS_SHOW").is_some() {
                     MARK_SHOWN.set(MARK_SHOWN.get() + 1);
                     eprintln!("marks census: host programs {programs:?} for {}", self.s.m.describe(index, 14));
@@ -9502,12 +9471,6 @@ impl<'a> Lower<'a> {
         // threads, so none is written (its bit is set by then).
         let once = self.x.mac.host_read_marks;
         if once && self.read_marked.iter().any(|&(v, b)| v == index && b == self.cur) {
-            #[cfg(test)]
-            MARK_SITES.with(|m| {
-                let mut x = m.get();
-                x[5] += 1;
-                m.set(x);
-            });
             return;
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);

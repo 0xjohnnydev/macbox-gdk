@@ -109,7 +109,11 @@ fn the_clean_up_option_reaches_the_translation() {
     });
     let report = check::take(&on.dxil).expect("the passes ran on the module written");
     check::arm(false);
-    assert!(report.after.1 <= report.before.1, "{report:?}");
+    assert!(
+        report.after.1 <= report.before.1,
+        "instruction count grew from {} to {} (bitcode: {} to {} bytes)",
+        report.before.1, report.after.1, report.bytes_before, report.bitcode.0
+    );
     assert_eq!(report.differs, None);
     assert_eq!(
         (report.ssa_before.as_deref(), report.ssa_after.as_deref()),

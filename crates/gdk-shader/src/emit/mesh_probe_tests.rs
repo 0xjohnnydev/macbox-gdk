@@ -201,11 +201,10 @@ pub(crate) fn parse(text: &str) -> Result<Probe, String> {
     let mut next = 0;
     for prim in [false, true] {
         let mut at = 0;
-        for i in 0..elements.len() {
-            if elements[i].1 != prim {
+        for (e, primitive, placed) in &mut elements {
+            if *primitive != prim {
                 continue;
             }
-            let (e, _, placed) = &mut elements[i];
             if !*placed {
                 if e.col == 0 {
                     at = next;

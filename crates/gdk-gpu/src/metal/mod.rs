@@ -515,6 +515,13 @@ impl Metal {
                     mem = %memory::debug_stats(),
                     "metal memory breakdown"
                 );
+                tracing::info!(
+                    frame,
+                    sync = %crate::descriptor::take_metal_sync_stats(frames),
+                    up = %texture::take_upload_stats(frames),
+                    watch = %crate::watch::frame_line(frames),
+                    "metal cpu breakdown"
+                );
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }

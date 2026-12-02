@@ -386,12 +386,14 @@ fn pump(s: &mut State) {
                     batch_words.extend_from_slice(prelude.sealed());
                 }
                 // The title addresses it names, where they are mapped now;
-                // skip re-resolution when no active mapping changed since recording
-                // (segment.pins already holds every wrap resolved at recording time).
-                let resolved = if segment.move_epoch != 0
-                    && !segment.pins.had_miss
-                    && segment.move_epoch == super::memory::move_epoch()
-                {
+                // skip re-resolution when none of this segment's pinned wraps
+                // were unmapped since recording (and no clipped root view saw
+                // an adjacent wrap arrive).
+                let resolved = if super::memory::segment_valid(
+                    &segment.pins,
+                    segment.unmap_epoch,
+                    segment.grow_epoch,
+                ) {
                     None
                 } else {
                     let t0 = stats_timing_on().then(std::time::Instant::now);
@@ -517,6 +519,9 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
     let timed = stats_timing_on();
+    if timed {
+        EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     // Pay completed GPU work first so `finish_downloads` / `texback` writes
     // are visible to `sync_heaps` and `upload_viewed` on this same frame.
     let t0 = timed.then(std::time::Instant::now);
@@ -555,8 +560,10 @@ static UPLOAD_UNTRIED_CALLS: AtomicU64 = AtomicU64::new(0);
 static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
 static RESOLVE_SEGS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
+static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
-fn stats_timing_on() -> bool {
+pub(crate) fn stats_timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0"))
 }
@@ -572,8 +579,10 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     let res = RESOLVE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let res_n = RESOLVE_SEGS.swap(0, Ordering::Relaxed) as f64 / f;
     let reap = REAP_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let exec_n = EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
+    let sub_wait = SUBMIT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     format!(
-        "comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms"
+        "exec={exec_n:.1} comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms sub_wait={sub_wait:.2}ms"
     )
 }
 
@@ -675,8 +684,14 @@ fn workers() {
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
-                    while q.is_empty() {
-                        q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                    if q.is_empty() {
+                        let tw = stats_timing_on().then(std::time::Instant::now);
+                        while q.is_empty() {
+                            q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(tw) = tw {
+                            SUBMIT_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
                     let first = q.pop_front().unwrap();
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,

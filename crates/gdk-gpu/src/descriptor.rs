@@ -294,6 +294,52 @@ fn mirror(handle: u64) {
 /// calls). Called before each submission: shaders take descriptors from the
 /// heap at indices in their data, where a slot never mirrored reads nothing.
 #[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+static METAL_SYNC_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_DIRTY: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_TAKE_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_VQ_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_RANGES_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_FORGOT_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_SCAN_SLOTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_CHANGED_SLOTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_CHANGED_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn note_metal_sync_detail(scanned: u64, changed: u64, changed_ns: u64) {
+    METAL_SYNC_SCAN_SLOTS.fetch_add(scanned, Ordering::Relaxed);
+    METAL_SYNC_CHANGED_SLOTS.fetch_add(changed, Ordering::Relaxed);
+    METAL_SYNC_CHANGED_NS.fetch_add(changed_ns, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
+    let f = frames.max(1.0);
+    let calls = METAL_SYNC_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
+    let dirty = METAL_SYNC_DIRTY.swap(0, Ordering::Relaxed) as f64 / f;
+    let take = METAL_SYNC_TAKE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let vq = METAL_SYNC_VQ_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let ranges = METAL_SYNC_RANGES_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let changed_ms = METAL_SYNC_CHANGED_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let forgot = METAL_SYNC_FORGOT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let scan_slots = METAL_SYNC_SCAN_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
+    let changed_slots = METAL_SYNC_CHANGED_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
+    format!(
+        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
+    )
+}
+
+#[cfg(windows)]
 pub(crate) fn sync_heaps() {
     sync(None);
 }
@@ -377,6 +423,10 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         if crate::metal::on() {
+            let timed = crate::metal::queue::stats_timing_on();
+            if timed {
+                METAL_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
             if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) {
                 let step = u64::from(step);
                 let told = reports::told(start, heap.desc.count);
@@ -421,52 +471,90 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 }
                 let need_written = told != reports::Told::Use;
                 if need_written && let Some(written) = &heap.written && !written.clean() {
+                    if timed {
+                        METAL_SYNC_DIRTY.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let t_take = timed.then(std::time::Instant::now);
                     let runs = written.take(start as usize, usize::MAX);
-                    let mut ranges: Vec<(u32, u32)> = Vec::new();
-                    let mut reg_end = 0u64;
-                    let mut reg_ok = false;
-                    let mut slots_n = 0u64;
-                    for (from, to) in runs {
-                        let (from, to) = (from as u64, to as u64);
-                        let mut at = from;
-                        while at < to {
-                            if at >= reg_end {
-                                let (rend, ok) = crate::host::source_region(at as usize);
-                                reg_end = rend as u64;
-                                reg_ok = ok;
-                            }
-                            let seg_end = reg_end.min(to);
-                            if reg_ok {
-                                let first = (at.max(start) - start) / step;
-                                let last = (seg_end.saturating_sub(start))
-                                    .div_ceil(step)
-                                    .min(u64::from(heap.desc.count));
-                                if first < last {
-                                    slots_n += last - first;
-                                    let mut c = first as u32;
-                                    let end_u = last as u32;
-                                    while c < end_u {
-                                        let next = (c + 2048).min(end_u);
-                                        ranges.push((c, next));
-                                        c = next;
-                                    }
+                    if let Some(t0) = t_take {
+                        METAL_SYNC_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let heap_bytes = u64::from(heap.desc.count).saturating_mul(step) as usize;
+                    crate::watch::with_metal_physical_read(start as usize, heap_bytes, |in_direct_res| {
+                        let t_vq = timed.then(std::time::Instant::now);
+                        let mut ranges: Vec<(u32, u32)> = Vec::new();
+                        let mut reg_end = 0u64;
+                        let mut reg_ok = false;
+                        let mut slots_n = 0u64;
+                        let mut push_range = |first: u64, last: u64| {
+                            if first < last {
+                                slots_n += last - first;
+                                let mut c = first as u32;
+                                let end_u = last as u32;
+                                while c < end_u {
+                                    let next = (c + 512).min(end_u);
+                                    ranges.push((c, next));
+                                    c = next;
                                 }
                             }
-                            at = seg_end.max(at + 1);
+                        };
+                        for (from, to) in runs {
+                            let (from, to) = (from as u64, to as u64);
+                            if in_direct_res {
+                                let first = (from.max(start) - start) / step;
+                                let last = (to.saturating_sub(start))
+                                    .div_ceil(step)
+                                    .min(u64::from(heap.desc.count));
+                                push_range(first, last);
+                                continue;
+                            }
+                            let mut at = from;
+                            while at < to {
+                                if at >= reg_end {
+                                    if let Some(wend) = crate::metal::memory::wrapped_run_end(at as usize) {
+                                        reg_end = wend as u64;
+                                        reg_ok = true;
+                                    } else {
+                                        let (rend, ok) = crate::host::source_region(at as usize);
+                                        reg_end = rend as u64;
+                                        reg_ok = ok;
+                                    }
+                                }
+                                let seg_end = reg_end.min(to);
+                                if reg_ok {
+                                    let first = (at.max(start) - start) / step;
+                                    let last = (seg_end.saturating_sub(start))
+                                        .div_ceil(step)
+                                        .min(u64::from(heap.desc.count));
+                                    push_range(first, last);
+                                }
+                                at = seg_end.max(at + 1);
+                            }
                         }
-                    }
-                    if slots_n >= 8192 && ranges.len() >= 4 {
-                        use rayon::prelude::*;
-                        let workers = rayon::current_num_threads().clamp(1, 6);
-                        let chunk = ranges.len().div_ceil(workers);
-                        ranges.par_chunks(chunk).for_each(|slice| {
-                            twin.sync_ranges(slice, start, step);
-                        });
-                    } else if !ranges.is_empty() {
-                        twin.sync_ranges(&ranges, start, step);
-                    }
+                        if let Some(t0) = t_vq {
+                            METAL_SYNC_VQ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let t_rng = timed.then(std::time::Instant::now);
+                        if slots_n >= 2048 && ranges.len() >= 4 {
+                            use rayon::prelude::*;
+                            let workers = rayon::current_num_threads().clamp(1, 6);
+                            let chunk = ranges.len().div_ceil(workers);
+                            ranges.par_chunks(chunk).for_each(|slice| {
+                                twin.sync_ranges(slice, start, step);
+                            });
+                        } else if !ranges.is_empty() {
+                            twin.sync_ranges(&ranges, start, step);
+                        }
+                        if let Some(t0) = t_rng {
+                            METAL_SYNC_RANGES_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                    });
                 }
+                let t_fg = timed.then(std::time::Instant::now);
                 twin.sync_forgotten(start, step);
+                if let Some(t0) = t_fg {
+                    METAL_SYNC_FORGOT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {
                     twin.scan(start, step);
                 }

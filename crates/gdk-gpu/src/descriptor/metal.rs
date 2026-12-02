@@ -58,8 +58,8 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     // SAFETY: `Entry` is `#[repr(C)]` of three `u64`s (8-byte aligned).
     let words = unsafe { &*(dst.cast::<[AtomicU64; 3]>()) };
     words[2].store(0, Ordering::Release);
-    words[1].store(entry.view, Ordering::Release);
-    words[0].store(entry.gpu, Ordering::Release);
+    words[1].store(entry.view, Ordering::Relaxed);
+    words[0].store(entry.gpu, Ordering::Relaxed);
     words[2].store(entry.metadata, Ordering::Release);
 }
 
@@ -392,7 +392,9 @@ impl MetalHeap {
     /// hoisting `BUILDING.read`, `WrapCacheGuard`, per-stripe locks, `VIEWS.read`,
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
+        let timed = crate::metal::queue::stats_timing_on();
         let mut changed = Vec::new();
+        let mut scanned = 0u64;
         let step_u = step as usize;
         for &(first, last) in ranges {
             let end = last.min(self.count);
@@ -400,6 +402,7 @@ impl MetalHeap {
                 continue;
             }
             let keys = &self.keys[first as usize..end as usize];
+            scanned += keys.len() as u64;
             let mut ptr = (start + u64::from(first) * step) as *const u8;
             for (off, slot_key) in keys.iter().enumerate() {
                 // SAFETY: caller verified the region containing `[first, end)` is mapped,
@@ -420,9 +423,16 @@ impl MetalHeap {
             }
         }
         if changed.is_empty() {
+            if timed {
+                super::note_metal_sync_detail(scanned, 0, 0);
+            }
             return;
         }
+        let t0 = timed.then(std::time::Instant::now);
         self.sync_changed(&changed);
+        if let Some(t0) = t0 {
+            super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
+        }
     }
 
     fn sync_changed(&self, changed: &[(u32, u64)]) {

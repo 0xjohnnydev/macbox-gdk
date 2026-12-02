@@ -61,20 +61,111 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static WRAPPED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static WRAP_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Incremented whenever any touched wrap or span is removed/replaced, or a new
-/// wrap lands immediately adjacent to a touched wrap (so an existing segment's
-/// resolved addresses or root-view spans could change).
-static MOVE_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Incremented whenever any touched wrap or span is removed/replaced; paired
+/// with [`REMOVED_RING`] so `queue::pump` skips `stream.resolved` unless one
+/// of the segment's own `wrap_id`s was removed.
+static UNMAP_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Incremented whenever a new wrap lands immediately adjacent to a touched wrap
+/// (only segments with a clipped root view or miss care).
+static GROW_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const REMOVED_RING_LEN: usize = 512;
+
+struct RemovedRing {
+    epoch: u64,
+    entries: [(u64, u64); REMOVED_RING_LEN],
+}
+
+static REMOVED_RING: RwLock<RemovedRing> = RwLock::new(RemovedRing {
+    epoch: 1,
+    entries: [(0, 0); REMOVED_RING_LEN],
+});
+
+struct GrowRing {
+    epoch: u64,
+    entries: [(u64, usize); REMOVED_RING_LEN],
+}
+
+static GROW_RING: RwLock<GrowRing> = RwLock::new(GrowRing {
+    epoch: 1,
+    entries: [(0, 0); REMOVED_RING_LEN],
+});
+
+fn note_grown_wrap(at: usize) {
+    let mut ring = GROW_RING.write().unwrap_or_else(|e| e.into_inner());
+    ring.epoch = ring.epoch.wrapping_add(1);
+    let slot = (ring.epoch as usize) & (REMOVED_RING_LEN - 1);
+    ring.entries[slot] = (ring.epoch, at);
+    GROW_EPOCH.store(ring.epoch, Ordering::Release);
+}
+
+fn note_removed_wraps(wrap_ids: &[u64]) {
+    if wrap_ids.is_empty() {
+        return;
+    }
+    let mut ring = REMOVED_RING.write().unwrap_or_else(|e| e.into_inner());
+    for &wid in wrap_ids {
+        ring.epoch = ring.epoch.wrapping_add(1);
+        let slot = (ring.epoch as usize) & (REMOVED_RING_LEN - 1);
+        ring.entries[slot] = (ring.epoch, wid);
+    }
+    UNMAP_EPOCH.store(ring.epoch, Ordering::Release);
+}
 
 /// Incremented each time a new wrap is added.
 pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)
 }
 
-/// Epoch bumped only when an active mapping/span could change out from under a
-/// recorded segment (letting `queue::pump` skip `stream.resolved` otherwise).
-pub(crate) fn move_epoch() -> u64 {
-    MOVE_EPOCH.load(Ordering::Acquire)
+/// Current `(unmap_epoch, grow_epoch)` snapshot for segment validation and
+/// recording caches.
+pub(crate) fn epochs() -> (u64, u64) {
+    (UNMAP_EPOCH.load(Ordering::Acquire), GROW_EPOCH.load(Ordering::Acquire))
+}
+
+/// Returns `true` if every wrap/span recorded in `pins` at `(unmap_epoch,
+/// grow_epoch)` is still valid and unchanged so `queue::pump` can skip
+/// re-resolving the segment's stream.
+pub(crate) fn segment_valid(pins: &Pins, unmap_epoch: u64, grow_epoch: u64) -> bool {
+    if unmap_epoch == 0 || pins.had_miss {
+        return false;
+    }
+    if !pins.short_root_ends.is_empty() {
+        let cur_grow = GROW_EPOCH.load(Ordering::Acquire);
+        if cur_grow != grow_epoch {
+            if cur_grow.saturating_sub(grow_epoch) > REMOVED_RING_LEN as u64 {
+                return false;
+            }
+            let ring = GROW_RING.read().unwrap_or_else(|e| e.into_inner());
+            if ring.epoch.saturating_sub(grow_epoch) > REMOVED_RING_LEN as u64 {
+                return false;
+            }
+            for e in (grow_epoch + 1)..=ring.epoch {
+                let (ep, at) = ring.entries[(e as usize) & (REMOVED_RING_LEN - 1)];
+                if ep != e || pins.short_root_ends.contains(&at) {
+                    return false;
+                }
+            }
+        }
+    }
+    let cur = UNMAP_EPOCH.load(Ordering::Acquire);
+    if cur == unmap_epoch {
+        return true;
+    }
+    if cur.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+        return false;
+    }
+    let ring = REMOVED_RING.read().unwrap_or_else(|e| e.into_inner());
+    if ring.epoch.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+        return false;
+    }
+    for e in (unmap_epoch + 1)..=ring.epoch {
+        let (ep, wid) = ring.entries[(e as usize) & (REMOVED_RING_LEN - 1)];
+        if ep != e || pins.wrap_ids.contains(&wid) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
@@ -121,6 +212,17 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
 fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
     let (&start, w) = map.range(..=va).next_back()?;
     (va - start < w.len).then(|| place_in(start, w, va))
+}
+
+/// Returns the exclusive end address of the live wrap containing `at`, if any.
+/// Used by descriptor-heap sync to avoid per-page `VirtualQuery` syscalls when
+/// write-watch page protections split an `XMemVirtualAlloc` region into 64 KiB
+/// fragments.
+pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, w) = map.range(..=at).next_back()?;
+    let end = start.saturating_add(w.len);
+    (at < end).then_some(end)
 }
 
 /// Where title address `va` (`len` bytes from it) is now, for a recorded
@@ -180,8 +282,8 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     let first_end = first + w.len;
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
     // wrap follows it. Use its existing wrap + page-table pair directly.
-    let found = if first_end >= hi_limit || !map.contains_key(&first_end) {
-        Some(place_in(first, w, va_u))
+    let (found, short_root_end) = if first_end >= hi_limit || !map.contains_key(&first_end) {
+        (Some(place_in(first, w, va_u)), (first_end < hi_limit).then_some(first_end))
     } else {
         // Fast path for multi-wrap root views: if an existing span with a pair
         // id already covers `va` and reaches `hi_limit` (or ends at a gap),
@@ -196,22 +298,25 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 .find(|&(&(s, l), w)| {
                     s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l)))
                 })
-                .map(|(&(s, _), w)| {
+                .map(|(&(s, l), w)| {
                     touch_used(w);
                     let offset = va_u - s;
-                    Place {
-                        handle: w.handle,
-                        offset: (w.base_offset + offset) as u64,
-                        wrap_offset: offset as u64,
-                        gpu: w.gpu + offset as u64,
-                        left: w.len - offset,
-                        id: w.id,
-                        wrap_id: w.wrap_id,
-                    }
+                    (
+                        Place {
+                            handle: w.handle,
+                            offset: (w.base_offset + offset) as u64,
+                            wrap_offset: offset as u64,
+                            gpu: w.gpu + offset as u64,
+                            left: w.len - offset,
+                            id: w.id,
+                            wrap_id: w.wrap_id,
+                        },
+                        (s + l < hi_limit).then_some(s + l),
+                    )
                 })
         };
-        if let Some(p) = fast_span {
-            Some(p)
+        if let Some((p, short_end)) = fast_span {
+            (Some(p), short_end)
         } else {
             // Walk forward over contiguous mapped wraps up to `hi_limit`, stopping
             // cleanly at the first unmapped gap rather than failing.
@@ -220,11 +325,15 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 let Some(next) = map.get(&run_end) else { break };
                 run_end += next.len;
             }
-            span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| Some(place_in(first, w, va_u)))
+            let short_end = (run_end < hi_limit).then_some(run_end);
+            (span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| Some(place_in(first, w, va_u))), short_end)
         }
     };
+    if let Some(end) = short_root_end {
+        note_short_root(end);
+    }
     if let Some(p) = found {
-        collect(p.handle);
+        collect(p.handle, p.wrap_id);
     }
     found
 }
@@ -500,7 +609,7 @@ fn evict_cold_spans(frame: u64) {
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     let mut views: Vec<Handle> = Vec::new();
-    let mut bumped_move = false;
+    let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
@@ -518,8 +627,8 @@ fn evict_cold_spans(frame: u64) {
                 views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
                 if let Some(id) = w.id {
                     ids.push(id);
-                    bumped_move = true;
                 }
+                removed_wrap_ids.push(w.wrap_id);
                 if w.owned {
                     retired.push(w);
                 }
@@ -530,9 +639,7 @@ fn evict_cold_spans(frame: u64) {
             SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
     }
-    if bumped_move {
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    }
+    note_removed_wraps(&removed_wrap_ids);
     for v in views {
         bury_view(v);
     }
@@ -675,11 +782,10 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
-/// `move_epoch` is unchanged) rather than a multi-wrap span.
+/// `unmap_epoch` is unchanged) rather than a multi-wrap span.
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
-        note_miss();
         return None;
     }
     if let Some(hit) = WRAP_CACHE.with(|c| {
@@ -706,7 +812,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         }
         None
     }) {
-        collect(hit.handle);
+        collect(hit.handle, hit.wrap_id);
         return Some((hit, true));
     }
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -732,7 +838,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         other => other,
     };
     if let Some(p) = found {
-        collect(p.handle);
+        collect(p.handle, p.wrap_id);
         if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
@@ -997,7 +1103,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
             WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
             WRAP_EPOCH.fetch_add(1, Ordering::Release);
             if adj_touched {
-                MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                note_grown_wrap(at);
             }
             drop(map);
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
@@ -1040,7 +1146,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
-            MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            note_grown_wrap(at);
         }
         drop(map);
         drop(_building);
@@ -1087,7 +1193,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                     WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
                     WRAP_EPOCH.fetch_add(1, Ordering::Release);
                     if adj_touched {
-                        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                        note_grown_wrap(at);
                     }
                     true
                 }
@@ -1142,7 +1248,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
                 WRAP_EPOCH.fetch_add(1, Ordering::Release);
                 if adj_touched {
-                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    note_grown_wrap(at);
                 }
                 true
             }
@@ -1279,9 +1385,16 @@ static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
 #[derive(Default)]
 pub(crate) struct Pins {
     handles: std::collections::HashSet<super::Handle>,
+    /// Unique `wrap_id`s of every wrap/span translated into this segment,
+    /// checked against [`REMOVED_RING`] in [`segment_valid`].
+    wrap_ids: std::collections::HashSet<u64>,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
+    /// End addresses where a `translate_root_view` stopped early at an unmapped
+    /// gap before its upper limit (so only a new wrap starting at one of these
+    /// exact addresses can extend a root view in this segment).
+    pub(crate) short_root_ends: std::collections::HashSet<usize>,
 }
 
 impl Pins {
@@ -1289,6 +1402,8 @@ impl Pins {
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
         self.had_miss |= other.had_miss;
+        self.short_root_ends.extend(other.short_root_ends.drain());
+        self.wrap_ids.extend(other.wrap_ids.drain());
         if other.handles.is_empty() {
             return;
         }
@@ -1380,14 +1495,25 @@ fn note_miss() {
     });
 }
 
-fn collect(handle: super::Handle) {
+fn note_short_root(end: usize) {
     SINK.with(|s| {
-        if let Some(pins) = s.borrow_mut().as_mut()
-            && pins.handles.insert(handle)
-        {
-            let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = state.get_or_insert_with(PinState::default);
-            *state.counts.entry(handle).or_default() += 1;
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            pins.short_root_ends.insert(end);
+        }
+    });
+}
+
+fn collect(handle: super::Handle, wrap_id: u64) {
+    SINK.with(|s| {
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            if wrap_id != 0 {
+                pins.wrap_ids.insert(wrap_id);
+            }
+            if pins.handles.insert(handle) {
+                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let state = state.get_or_insert_with(PinState::default);
+                *state.counts.entry(handle).or_default() += 1;
+            }
         }
     });
 }
@@ -1698,6 +1824,7 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
 
 fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
+    let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
@@ -1713,6 +1840,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             if let Some(w) = spans.remove(&key) {
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
+                removed_wrap_ids.push(w.wrap_id);
                 if let Some(id) = w.id
                     && super::pages::unmap_pair(id)
                 {
@@ -1754,6 +1882,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             let touched = w.touched.load(Ordering::Acquire);
             if touched || exposed || !views.is_empty() {
                 removed.needs_wait = true;
+                removed_wrap_ids.push(w.wrap_id);
             }
             removed.views.extend(views);
             let w_len = w.len;
@@ -1763,9 +1892,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
         }
     }
-    if removed.needs_wait {
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    }
+    note_removed_wraps(&removed_wrap_ids);
     removed
 }
 
@@ -2109,5 +2236,35 @@ mod tests {
         ];
         let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64);
         assert_eq!(picked, vec![(0x1000, 0x2000), (0x3000, 0x1000), (0x10_0000, 0x2000), (0x20_0000, 0x2000)]);
+    }
+
+    #[test]
+    fn segment_valid_skips_unrelated_unmaps_and_detects_pinned_unmap_or_short_root_grow() {
+        let (u0, g0) = epochs();
+        let mut pins = Pins::default();
+        pins.wrap_ids.insert(101);
+        pins.wrap_ids.insert(202);
+        assert!(segment_valid(&pins, u0, g0), "fresh segment valid");
+
+        // Unrelated wrap removal must NOT invalidate this segment.
+        note_removed_wraps(&[999_001, 999_002]);
+        assert!(segment_valid(&pins, u0, g0), "unrelated unmap keeps segment valid");
+
+        // Adjacent wrap growth at an unrelated address must NOT invalidate this
+        // segment, even when it has short roots.
+        pins.short_root_ends.insert(0x4000_0000);
+        note_grown_wrap(0x8000_0000);
+        assert!(segment_valid(&pins, u0, g0), "unrelated grow keeps short-root segment valid");
+
+        // Adjacent wrap growth starting right at a recorded short-root end DOES invalidate.
+        note_grown_wrap(0x4000_0000);
+        assert!(!segment_valid(&pins, u0, g0), "matching short-root grow invalidates segment");
+        pins.short_root_ends.clear();
+
+        // Removing one of this segment's own wraps MUST invalidate it.
+        let (u1, g1) = epochs();
+        assert!(segment_valid(&pins, u1, g1));
+        note_removed_wraps(&[202]);
+        assert!(!segment_valid(&pins, u1, g1), "removing a pinned wrap invalidates segment");
     }
 }

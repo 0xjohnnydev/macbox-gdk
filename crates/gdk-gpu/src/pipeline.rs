@@ -174,7 +174,7 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
 }
 
 impl Shader {
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
         Self::with_hash(stage, bytes, blake3::hash(bytes))
     }

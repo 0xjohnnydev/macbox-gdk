@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-use bridge::{ArchiveStatsArgs, RegionArgs};
+use bridge::{ArchiveStatsArgs, MetalFxArgs, RegionArgs};
 use bridge::{
     Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
     WrapArgs,
@@ -398,6 +398,16 @@ impl Metal {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::ArchiveStats, &mut a) };
+        a
+    }
+
+    /// MetalFX state; with `stop_temporal`, first takes the path a temporal
+    /// GPU timeout takes (later temporal upscales run spatial).
+    #[cfg(test)]
+    pub(crate) fn metalfx(&self, stop_temporal: bool) -> MetalFxArgs {
+        let mut a = MetalFxArgs { stop_temporal: u64::from(stop_temporal), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MetalFx, &mut a) };
         a
     }
 

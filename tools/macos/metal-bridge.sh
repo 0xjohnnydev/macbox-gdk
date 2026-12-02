@@ -63,7 +63,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 17
+#define ABI 18
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -629,6 +629,17 @@ static void make_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// Says once that macOS revoked this process's GPU access (after too many
+// timeouts or hangs it caused). That holds for the device, not one queue: no
+// command buffer of this process runs again, so nothing renders until restart.
+static void gpu_error(NSError *e)
+{
+    static _Atomic int said_revoked;
+    if (e.code == MTLCommandBufferErrorAccessRevoked && atomic_exchange(&said_revoked, 1) == 0)
+        fprintf(stderr, "macbox_metal: macOS revoked this process's GPU access after repeated GPU errors; "
+                "no further GPU work will run until MacBox is restarted\n");
+}
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
@@ -1159,6 +1170,7 @@ static NTSTATUS present(void *p)
         [encoder endEncoding];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
+                gpu_error(done.error);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
@@ -2402,9 +2414,18 @@ struct mfx_spatial_key {
 static id<MTLFXTemporalScaler> mfx_temporal;
 // Set once a MetalFX temporal command buffer timed out on the GPU (seen on
 // some Apple GPUs; cause not established): later temporal upscales take the
-// spatial path, so one timeout does not repeat every frame until the GPU
-// ignores all of this process's submissions.
+// spatial path. A timeout alone leaves the queue usable, but macOS revokes a
+// process's GPU access for good after too many of them (`gpu_error`), so a
+// timeout must not repeat every frame.
 static _Atomic int mfx_temporal_off;
+// Upscales encoded through each MetalFX scaler.
+static _Atomic u64 mfx_temporal_runs, mfx_spatial_runs;
+
+static void mfx_temporal_stop(const char *why)
+{
+    if (atomic_exchange(&mfx_temporal_off, 1) == 0)
+        fprintf(stderr, "macbox_metal: MetalFX temporal %s; upscaling with MetalFX spatial for the rest of the run\n", why);
+}
 static struct mfx_temporal_key mfx_temporal_k;
 static id<MTLFXSpatialScaler> mfx_spatial;
 static struct mfx_spatial_key mfx_spatial_k;
@@ -2665,6 +2686,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
     static _Atomic u64 said, said_code1;
     NSError *e = done.error;
+    gpu_error(e);
     if (e.code == 1) {
         if (atomic_fetch_add(&said_code1, 1) >= 4) return;
     } else if (atomic_fetch_add(&said, 1) >= 10) {
@@ -3958,6 +3980,7 @@ static NTSTATUS submit(void *p)
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            atomic_fetch_add(&mfx_temporal_runs, 1);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -3967,9 +3990,8 @@ static NTSTATUS submit(void *p)
                                         fprintf(stderr, "macbox_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     }
-                                    if (done.error.code == MTLCommandBufferErrorTimeout && atomic_exchange(&mfx_temporal_off, 1) == 0)
-                                        fprintf(stderr, "macbox_metal: MetalFX temporal timed out on the GPU; "
-                                                "upscaling with MetalFX spatial for the rest of the run\n");
+                                    gpu_error(done.error);
+                                    if (done.error.code == MTLCommandBufferErrorTimeout) mfx_temporal_stop("timed out on the GPU");
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
@@ -4042,9 +4064,11 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            atomic_fetch_add(&mfx_spatial_runs, 1);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    gpu_error(done.error);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
@@ -4745,6 +4769,20 @@ static NTSTATUS archive_stats(void *p)
     return 0;
 }
 
+// 18: MetalFX state: with `stop_temporal`, takes the path a temporal GPU
+// timeout takes (for tests); whether temporal is off, and the upscales each
+// scaler ran.
+struct metalfx_args { u64 stop_temporal, temporal_off, temporal_runs, spatial_runs; };
+static NTSTATUS metalfx(void *p)
+{
+    struct metalfx_args *a = p;
+    if (a->stop_temporal) mfx_temporal_stop("was turned off by the caller");
+    a->temporal_off = (u64)atomic_load(&mfx_temporal_off);
+    a->temporal_runs = atomic_load(&mfx_temporal_runs);
+    a->spatial_runs = atomic_load(&mfx_spatial_runs);
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -4764,6 +4802,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    metalfx,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

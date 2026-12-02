@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 17;
+pub(crate) const ABI: u64 = 18;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,7 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(test)]
     ArchiveStats = 17,
+    MetalFx = 18,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -326,6 +327,19 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) add_failures: u64,
     pub(crate) save_failures: u64,
     pub(crate) rename_failures: u64,
+}
+
+/// MetalFX state (`metalfx`): `stop_temporal` takes the path a temporal GPU
+/// timeout takes; then whether temporal is off, and the upscales each
+/// scaler ran.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MetalFxArgs {
+    pub(crate) stop_temporal: u64,
+    pub(crate) temporal_off: u64,
+    pub(crate) temporal_runs: u64,
+    pub(crate) spatial_runs: u64,
 }
 
 #[cfg(test)]

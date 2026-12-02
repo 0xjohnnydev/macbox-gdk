@@ -1239,6 +1239,116 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     }
 }
 
+/// Once a temporal GPU timeout turned MetalFX temporal off (taken here
+/// through the bridge's own entry, as no timeout can be caused safely), the
+/// next temporal request runs the spatial scaler and completes. In a child
+/// process: the switch lasts for the rest of the process.
+#[test]
+fn temporal_upscale_runs_spatial_once_a_timeout_turned_temporal_off() {
+    const NAME: &str = "temporal_upscale_runs_spatial_once_a_timeout_turned_temporal_off";
+    const CHILD: &str = "MACBOX_TEST_TEMPORAL_OFF_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        temporal_off_child();
+        return;
+    }
+    if bridge(NAME).is_none() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "the child failed:\n{text}");
+}
+
+fn temporal_off_child() {
+    let m = metal().expect("the child has the bridge");
+    let (in_w, in_h) = (64u32, 64u32);
+    let (out_w, out_h) = (128u32, 128u32);
+    let make = |format, width, height, usage, storage| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(width),
+            height: u64::from(height),
+            usage,
+            storage,
+            ..Default::default()
+        })
+        .expect("texture")
+    };
+    let color = make(format::mtl::RGBA16_FLOAT, in_w, in_h, 1 | 4, 2);
+    let depth = make(format::mtl::DEPTH32_FLOAT, in_w, in_h, 1 | 4, 2);
+    let motion = make(format::mtl::RG16_FLOAT, in_w, in_h, 1 | 4, 2);
+    let dst = make(format::mtl::RGBA16_FLOAT, out_w, out_h, 1 | 2, 0);
+    let errors = m.errors();
+    // Clears the inputs, asks for a temporal upscale (mode 0, HDR, auto
+    // exposure, reset) and checks the output's centre took the input colour.
+    let upscale = || {
+        let mut s = Stream::default();
+        let clear = |texture| stream::Attachment { texture, load: 1, ..Default::default() };
+        s.pass(
+            &[(clear(color.handle), [1.0, 0.5, 0.25, 1.0]), (clear(motion.handle), [0.0; 4])],
+            Some((clear(depth.handle), 0.5)),
+            None,
+            (in_w, in_h),
+            1,
+            1,
+        );
+        s.end_pass();
+        let flags = 0x01u64 | 0x20 | (1 << 16);
+        s.temporal_upscale(
+            color.handle,
+            depth.handle,
+            motion.handle,
+            0,
+            0,
+            dst.handle,
+            [in_w, in_h],
+            [out_w, out_h],
+            [in_w, in_h],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            1.0,
+            0.0,
+            flags,
+        );
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the upscale did not finish");
+        assert_eq!(m.errors(), errors, "the upscale ended in a GPU error");
+        let mut texels = vec![0u16; (out_w * out_h * 4) as usize];
+        m.texture_region(dst.handle, false, (out_w, out_h), texels.as_mut_ptr().cast(), (out_w * 8) as usize);
+        let at = ((out_h / 2 * out_w + out_w / 2) * 4) as usize;
+        let centre: Vec<f32> = texels[at..at + 3].iter().map(|&h| f16_to_f32(h)).collect();
+        for (got, want) in centre.iter().zip([1.0f32, 0.5, 0.25]) {
+            assert!((got - want).abs() < 0.08, "centre {centre:?}");
+        }
+    };
+    let start = m.metalfx(false);
+    assert_eq!(start.temporal_off, 0, "{start:?}");
+    upscale();
+    let on = m.metalfx(false);
+    assert_eq!((on.temporal_runs, on.spatial_runs), (start.temporal_runs + 1, start.spatial_runs), "{on:?}");
+    let off = m.metalfx(true);
+    assert_eq!(off.temporal_off, 1, "{off:?}");
+    upscale();
+    let after = m.metalfx(false);
+    assert_eq!((after.temporal_runs, after.spatial_runs), (off.temporal_runs, off.spatial_runs + 1), "{after:?}");
+    for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+        m.release(h);
+    }
+}
+
+/// An IEEE half's value (normal numbers and zero; enough for colours).
+fn f16_to_f32(h: u16) -> f32 {
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff) / 1024.0;
+    let magnitude = if exponent == 0 { mantissa * f32::exp2(-14.0) } else { (1.0 + mantissa) * f32::exp2((exponent - 15) as f32) };
+    if h & 0x8000 != 0 { -magnitude } else { magnitude }
+}
+
 #[test]
 fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
     let Some(m) = bridge("temporal_upscale_after_render_pass_with_depth32_stencil8") else { return };

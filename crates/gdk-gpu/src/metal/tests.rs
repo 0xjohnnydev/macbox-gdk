@@ -119,6 +119,103 @@ fn the_completion_word_moves_with_no_wait() {
 #[cfg(macbox_dxc_metal)]
 const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
 
+/// The pipeline archive across processes: an empty cache gets a shard; a
+/// fresh process on that cache finds the pipeline in it; a cache where the
+/// shard cannot be put in place reports that and still runs the pipeline.
+/// Each phase is this test again in a child process, as the bridge reads its
+/// cache once per process.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
+    const NAME: &str = "pipeline_archive_shards_are_written_then_hit_and_their_failures_reported";
+    if let Ok(phase) = std::env::var(ARCHIVE_PHASE) {
+        archive_phase(&phase);
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    // Outside the source tree (and the Wine prefix inside it), unique per run.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-archive-test-{}-{nanos}", std::process::id());
+    let (good, blocked) = (format!(r"{root}\good"), format!(r"{root}\blocked"));
+    for dir in [&good, &blocked] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked)] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(ARCHIVE_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", cache)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+const ARCHIVE_PHASE: &str = "MACBOX_TEST_ARCHIVE_PHASE";
+
+/// One phase of the archive test, in a child process with its own cache.
+#[cfg(macbox_dxc_metal)]
+fn archive_phase(phase: &str) {
+    let draw = || draw_triangle("archive phase", false);
+    let m = metal().expect("the child has the bridge");
+    let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+    // The bridge's own folder in the cache (named for the GPU family).
+    let folder = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
+        .expect("the bridge made its cache folder");
+    let shard = folder.join("pipelines.metallib");
+    let before = m.archive_stats(false);
+    assert_eq!(before.enabled, 1, "{before:?}");
+    match phase {
+        "write" => {
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            draw();
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 1, "no shard was written: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert!(std::fs::metadata(&shard).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {shard:?}");
+        }
+        "hit" => {
+            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            draw();
+            let after = m.archive_stats(false);
+            assert!(after.hits > before.hits, "the pipeline was not found in the shard: {after:?}");
+            assert_eq!(after.misses, before.misses, "{after:?}");
+        }
+        "blocked" => {
+            // A folder where the shard goes: writing it fails at the rename.
+            std::fs::create_dir(&shard).unwrap();
+            draw();
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 0, "{after:?}");
+            assert!(after.rename_failures + after.save_failures > 0, "the failed write went unreported: {after:?}");
+            // Rendering goes on after the failure.
+            draw();
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
 #[cfg(macbox_dxc_metal)]
 #[repr(C)]

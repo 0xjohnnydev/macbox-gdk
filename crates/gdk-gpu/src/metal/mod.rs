@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-use bridge::RegionArgs;
+use bridge::{ArchiveStatsArgs, RegionArgs};
 use bridge::{
     Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
     WrapArgs,
@@ -78,6 +78,17 @@ pub(crate) fn working_set() -> u64 {
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
+    // The pipeline cache folder, from this process's environment (Wine's
+    // unix side does not see variables a parent set for a child process).
+    let mut cache = [0u8; 1024];
+    let folder = if std::env::var_os("MACBOX_METAL_NO_CACHE").is_some() {
+        None
+    } else {
+        ["MACBOX_METAL_CACHE", "MACBOX_CACHE_DIR"].iter().find_map(|v| std::env::var(v).ok().filter(|p| !p.is_empty()))
+    };
+    if let Some(folder) = folder.filter(|f| f.len() < cache.len()) {
+        cache[..folder.len()].copy_from_slice(folder.as_bytes());
+    }
     let mut init = InitArgs {
         abi: bridge::ABI,
         ok: 0,
@@ -88,6 +99,7 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        cache,
         name: [0; 64],
         err: [0; 128],
     };
@@ -377,6 +389,16 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Sampler, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// The pipeline archive's counters; with `flush`, after queued
+    /// registrations are in and the shard is written.
+    #[cfg(test)]
+    pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
+        let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::ArchiveStats, &mut a) };
+        a
     }
 
     /// Copies a 2D region of level 0, slice 0 of a shared texture from

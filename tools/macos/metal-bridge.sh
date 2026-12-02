@@ -63,7 +63,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 16
+#define ABI 17
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -104,6 +104,10 @@ static int write_shard_idx;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses;
+// Shards read at init, shards written to disk, and failures registering a
+// pipeline, serializing a shard or moving it into place (`archive_stats`).
+static _Atomic u64 archive_shards_loaded, archive_shards_written;
+static _Atomic u64 archive_add_failures, archive_save_failures, archive_rename_failures;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
@@ -114,6 +118,14 @@ static NSString *archive_shard_path(int idx)
     if (!archive_root) return nil;
     if (idx <= 0) return [archive_root stringByAppendingPathComponent:@"pipelines.metallib"];
     return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%02d.metallib", idx]];
+}
+
+// Rate-limited: the first few archive write failures of each kind.
+static void archive_warn(_Atomic u64 *count, const char *what, NSString *path, const char *why)
+{
+    if (atomic_fetch_add(count, 1) < 8)
+        fprintf(stderr, "macbox_metal: binary archive %s failed for %s (%s)\n",
+                what, path.lastPathComponent.UTF8String ?: "?", why ?: "?");
 }
 
 static u64 file_size_bytes(NSString *path)
@@ -149,14 +161,12 @@ static BOOL external_cache_path(NSString *path)
     return YES;
 }
 
-static void init_cache(void)
+// `raw`: the cache folder the caller found in its environment (empty: none).
+static void init_cache(const char *raw)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
-    if (getenv("MACBOX_METAL_NO_CACHE")) return;
-    const char *raw = getenv("MACBOX_METAL_CACHE");
-    if (!raw || !raw[0]) raw = getenv("MACBOX_CACHE_DIR");
-    if (!raw || !raw[0]) return;
+    if (!raw[0]) return;
     // Convert Wine Z:\... paths to POSIX /...
     char buf[1024];
     size_t i = 0, o = 0;
@@ -171,6 +181,8 @@ static void init_cache(void)
     archive_root = root;
     NSError *err = nil;
     if (!external_cache_path(ir_cache_dir) || ![[NSFileManager defaultManager] createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
+        fprintf(stderr, "macbox_metal: cache %s unusable (%s); pipelines are not cached\n",
+                root.UTF8String ?: "?", err ? err.localizedDescription.UTF8String ?: "?" : "inside the source tree");
         ir_cache_dir = nil;
         archive_root = nil;
         return;
@@ -190,6 +202,7 @@ static void init_cache(void)
         id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
         if (a) {
             [loaded addObject:a];
+            atomic_fetch_add(&archive_shards_loaded, 1);
             last_existing = idx;
             last_size = sz;
         } else {
@@ -224,7 +237,9 @@ static void ensure_write_archive_on_queue(void)
     }
     if (!write_archive) {
         bd.url = nil;
+        err = nil;
         write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive) archive_warn(&archive_save_failures, "creation", write_archive_path, err.localizedDescription.UTF8String);
     }
 }
 
@@ -234,20 +249,29 @@ static void save_archive_on_queue(void)
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", write_archive_path, (int)getpid()];
-    if (!external_cache_path(tmp) || !external_cache_path(write_archive_path)) return;
+    if (!external_cache_path(tmp) || !external_cache_path(write_archive_path)) {
+        archive_warn(&archive_save_failures, "save", write_archive_path, "path inside the source tree");
+        return;
+    }
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    BOOL ok = [write_archive serializeToURL:tmp_url error:&err];
-    if (ok) {
-        rename(tmp.UTF8String, write_archive_path.UTF8String);
-        if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < ARCHIVE_MAX_SHARDS) {
-            write_shard_idx++;
-            write_archive_path = archive_shard_path(write_shard_idx);
-            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-            write_archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
-        }
-    } else {
+    if (![write_archive serializeToURL:tmp_url error:&err]) {
+        archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
+        return;
+    }
+    if (rename(tmp.UTF8String, write_archive_path.UTF8String) != 0) {
+        archive_warn(&archive_rename_failures, "rename", write_archive_path, strerror(errno));
+        unlink(tmp.UTF8String);
+        return;
+    }
+    atomic_fetch_add(&archive_shards_written, 1);
+    if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < ARCHIVE_MAX_SHARDS) {
+        write_shard_idx++;
+        write_archive_path = archive_shard_path(write_shard_idx);
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive) archive_warn(&archive_save_failures, "creation", write_archive_path, err.localizedDescription.UTF8String);
     }
 }
 
@@ -473,7 +497,7 @@ static void stats_maybe_report_locked(void)
             "bar(c=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -493,7 +517,9 @@ static void stats_maybe_report_locked(void)
             atomic_load(&res_stex_cnt), atomic_load(&res_stex_bytes) / 1073741824.0,
             atomic_load(&res_sbuf_cnt), atomic_load(&res_sbuf_bytes) / 1073741824.0,
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
-            atomic_load(&archive_hits), atomic_load(&archive_misses));
+            atomic_load(&archive_hits), atomic_load(&archive_misses),
+            atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
+            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -605,7 +631,7 @@ static void make_resident(id<MTLAllocation> allocation)
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -630,7 +656,7 @@ static NTSTATUS init(void *p)
                 [residency requestResidency];
                 [queue addResidencySet:residency];
             }
-            init_cache();
+            init_cache(a->cache);
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1727,7 +1753,8 @@ static NTSTATUS make_pipeline(void *p)
             }
             if (pipeline) {
                 enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                    [wa addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                    NSError *e = nil;
+                    if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e]) archive_warn(&archive_add_failures, "compute pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
                 });
             }
         }
@@ -1873,7 +1900,8 @@ static NTSTATUS make_graphics(void *p)
                     }
                     if (pipeline) {
                         enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                            [wa addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            NSError *e = nil;
+                            if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
                         });
                     }
                 }
@@ -1910,7 +1938,8 @@ static NTSTATUS make_graphics(void *p)
                     }
                     if (pipeline) {
                         enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                            [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            NSError *e = nil;
+                            if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
                         });
                     }
                 }
@@ -1948,7 +1977,8 @@ static NTSTATUS make_graphics(void *p)
                     }
                     if (pipeline) {
                         enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                            [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            NSError *e = nil;
+                            if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
                         });
                     }
                 }
@@ -4677,6 +4707,30 @@ static NTSTATUS make_buffer(void *p)
     return 0;
 }
 
+// 17: the pipeline archive's counters; with `flush`, first waits for queued
+// registrations and writes the shard if it changed.
+struct archive_stats_args { u64 flush, enabled, hits, misses, shards_loaded, shards_written, add_failures, save_failures, rename_failures; };
+static NTSTATUS archive_stats(void *p)
+{
+    struct archive_stats_args *a = p;
+    if (a->flush && archive_save_queue) {
+        dispatch_sync(archive_save_queue, ^{
+            @autoreleasepool {
+                save_archive_on_queue();
+            }
+        });
+    }
+    a->enabled = archive_write_enabled();
+    a->hits = atomic_load(&archive_hits);
+    a->misses = atomic_load(&archive_misses);
+    a->shards_loaded = atomic_load(&archive_shards_loaded);
+    a->shards_written = atomic_load(&archive_shards_written);
+    a->add_failures = atomic_load(&archive_add_failures);
+    a->save_failures = atomic_load(&archive_save_failures);
+    a->rename_failures = atomic_load(&archive_rename_failures);
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -4695,6 +4749,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_view,
     make_buffer_view,
     make_buffer,
+    archive_stats,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

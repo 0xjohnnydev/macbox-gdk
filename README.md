@@ -54,11 +54,22 @@ tools/macos/test-metal.sh     # 65 synthetic Metal GPU tests under Wine
 
 ## Changelog
 
-- **Streaming CPU & write-watch pacing:** Defaulted `MACBOX_HOT_OPEN=4` on native Metal with lock-free atomic read-side takes, frame-windowed streak promotion for dynamic texture pages, shorter guard-lock holds, batched unprotects, direct-reservation `PAGE_SCRATCH` texture hashing, `WRAPS`-backed descriptor-heap sync (eliminating per-page `VirtualQuery` calls), relaxed inner descriptor writes, and per-wrap/per-address ring validation (`REMOVED_RING` / `GROW_RING`) to avoid unnecessary segment re-resolution. Added per-phase CPU breakdown telemetry under `MACBOX_METAL_STATS=1`.
-- **Native Metal shader defaults:** Defaulted `MACBOX_UAV_SIZE_LEVEL0` and `MACBOX_CODE_TABLE_LOADS` on whenever `MACBOX_GPU=metal` is active.
-- **Memory & compile-stall reductions:** Added console-RAM-bounded Metal texture eviction, zero-copy skip for detached pages in direct physical reservations, lock-light non-overlapping wrapping, batched physical unmaps, 4–8 MiB coalesced spans with cold-span eviction, `WrapCacheGuard` in `MetalQueue::pump`, and live-gameplay compute (`20 ms`) / graphics (`12 ms`) pipeline wait budgets.
-- **MetalFX & presentation:** Added native `MTLFXTemporalScaler` (default, with Halton jitter queries), `MTLFXSpatialScaler`, bilinear fallback, `RGB9E5` destination packing, hardware linear presentation/overlay filtering, aspect-preserving letterboxing, and exact client-ratio window sizing.
-- **Concurrent compute & CI:** Enabled pipeline-ordered concurrent compute encoders (`MACBOX_METAL_SERIAL_COMPUTE=pipeline`), `MACBOX_METAL_FAST_IR=1`, AMD `clzero` translation for Rosetta, bundled BCPack tables, and `65/65` synthetic Metal tests.
+### 2026-12-02
+- `9aae538` — Aligned `tools/macos/run.sh` defaults (`WINEMSYNC=1`, `MACBOX_DSTORAGE_WORKERS=6`, `MACBOX_SCREEN_PASS_WAIT=15`, `MACBOX_PRESENT_COMPOSITE=1`).
+- `60c3ac4` — Cut streaming write-watch, texture upload, descriptor-heap sync, and segment-resolution CPU overhead (`MACBOX_HOT_OPEN=4` Metal default, frame-windowed `take_many` streaks, `PAGE_SCRATCH` direct-reservation hashing, `WRAPS`-backed descriptor sync, `REMOVED_RING`/`GROW_RING` validation, `MACBOX_METAL_STATS=1` CPU breakdown; `65/65` Metal tests).
+- `6a23247` — Defaulted `MACBOX_UAV_SIZE_LEVEL0` and `MACBOX_CODE_TABLE_LOADS` on native Metal.
+
+### 2026-12-01
+- `7a267fd` — Cut moving memory footprint, lock contention, and compile stalls (console-RAM-bounded texture eviction, lock-light wrapping, coalesced physical spans, `WrapCacheGuard`, live compute/graphics pipeline wait budgets; `64/64` Metal tests).
+- `f1bae74` — Added native MetalFX temporal upscaling (`MTLFXTemporalScaler`), `RGB9E5` packing, linear aspect-preserving presentation, and exact client-ratio window sizing.
+- `bf16169` — Enabled pipeline-ordered concurrent Metal compute (`MACBOX_METAL_SERIAL_COMPUTE=pipeline`) and `MACBOX_METAL_FAST_IR=1` (`60/60` Metal tests).
+- `25076a8` — Sized Metal texture eviction to host working set and reduced write-watch contention.
+- `42d0a52` — Translated AMD `clzero` clear loops on non-CLZERO / Rosetta hosts.
+- `3dbfac8` — Enabled generic shader clarity and compute defaults in `tools/macos/run.sh`.
+- `4a83a22` / `ca7d552` — Added GitHub Actions CI (`policy`, host tests, Windows non-GPU tests, Clippy correctness).
+- `414e2db` — Bundled BCPack format constant tables by default.
+- `1c39214` — Streamlined the native Metal macOS launcher, setup script, and docs (`59/59` Metal tests).
+- `f59bbea` — Initial clean-room MacBox GDK repository with native Metal backend (`58/58` Metal tests).
 
 ## Roadmap
 

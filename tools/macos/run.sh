@@ -76,6 +76,13 @@ if [ "${MACOS_MAJOR:-0}" -ge 27 ] 2>/dev/null; then
 else
     d MACBOX_FAULT_TRACKING 0
 fi
+# With fault tracking on (macOS 27+) and the Metal backend, default to the
+# picture-safe staged-copy rules (`MACBOX_NMT_PAGES=1`: count, copies and
+# views): full write-fault guarding of streaming memory stutters. Set
+# MACBOX_NMT_PAGES=0 to guard everything as before.
+if [ "$MACBOX_GPU" = metal ] && [ "$MACBOX_FAULT_TRACKING" = 1 ]; then
+    d MACBOX_NMT_PAGES 1
+fi
 d MACBOX_VETTED_PAGES 1
 d MACBOX_OPENED_FAULTS 1
 d MACBOX_WATCH_RUNS 1

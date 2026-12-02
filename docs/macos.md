@@ -31,6 +31,12 @@ sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
 
 This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-windows/macbox_metal.dll`. If you invoke `gdk-run.exe` directly under Wine without `tools/macos/run.sh`, set `MACBOX_GPU=metal`, `WINEDLLPATH=/path/to/target/metal`, `MACBOX_METAL_DLL=Z:\path\to\target\metal\x86_64-windows\macbox_metal.dll`, and `MACBOX_MSC_LIB=/path/to/libmetalirconverter.dylib`.
 
+For startup benchmarks, build the executable and bridge once. Set
+`MACBOX_RUN_EXE` to the absolute path of the prebuilt `gdk-run.exe` and keep
+its matching bridge under `target/metal`. The launcher keeps its runtime
+settings and path handling, skips Cargo, and uses the selected build's
+features. Leave the variable unset to build from the current source.
+
 ## Key Environment Variables
 
 | Variable | Effect |
@@ -53,6 +59,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
+| `MACBOX_METAL_STAGING_CACHE_MIB=<n>` | Idle texture upload staging budget in MiB (default and maximum `128`, rounded down to 8 MiB chunks; `0` disables reuse of idle staging chunks). In-flight uploads retain their buffers until completion. `MACBOX_METAL_STATS=1` reports idle MiB, reuse counts, and new staging buffers. |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
 | `MACBOX_METAL_SERIAL_COMPUTE=pipeline\|1\|0` | Compute encoder sync mode (default `pipeline`: concurrent within same pipeline, barrier on pipeline switch; `1`: strict serial; `0`: concurrent) |

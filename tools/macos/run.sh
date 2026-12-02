@@ -12,6 +12,7 @@
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
 # are converted to Wine Z:\... paths automatically.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
+# MACBOX_RUN_EXE=/absolute/path/gdk-run.exe runs a prebuilt executable.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -37,9 +38,21 @@ WINE_LIB="$(dirname "$WINE")/../lib"
     exit 1
 }
 
+run_exe="${MACBOX_RUN_EXE:-}"
+if [ -n "$run_exe" ]; then
+    case "$run_exe" in
+        /*) ;;
+        *) echo "MACBOX_RUN_EXE must be an absolute path" >&2; exit 1 ;;
+    esac
+    [ -f "$run_exe" ] && [ -r "$run_exe" ] || {
+        echo "cannot read MACBOX_RUN_EXE: $run_exe" >&2
+        exit 1
+    }
+fi
+
 # Build the D3DMetal DXC helper if available so build-time shader probes work.
 DXC_LIB="${DXC_LIB:-$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib}"
-if [ -z "${MACBOX_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
+if [ -z "$run_exe" ] && [ -z "${MACBOX_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
     helper="$ROOT/target/dxc-d3dmetal"
     mkdir -p "$ROOT/target"
     if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
@@ -56,7 +69,12 @@ if [ "$MACBOX_GPU" = metal ]; then
     BRIDGE="$ROOT/target/metal"
     STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
     UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"
-    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ]; then
+    if [ -n "$run_exe" ]; then
+        [ -f "$STUB" ] && [ -f "$UNIX_SO" ] || {
+            echo "MACBOX_RUN_EXE needs the matching prebuilt Metal bridge in $BRIDGE" >&2
+            exit 1
+        }
+    elif [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ]; then
         CC_WIN="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
         sh tools/macos/metal-bridge.sh "$BRIDGE" "$CC_WIN"
     fi
@@ -120,13 +138,16 @@ for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DI
     fi
 done
 
-if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
-else
-    cargo build --quiet --release -p gdk-run --target "$TARGET"
+if [ -z "$run_exe" ]; then
+    if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
+        cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
+    else
+        cargo build --quiet --release -p gdk-run --target "$TARGET"
+    fi
+    metadata=$(cargo metadata --format-version 1 --no-deps)
+    target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+    run_exe="$target_dir/$TARGET/release/gdk-run.exe"
 fi
-metadata=$(cargo metadata --format-version 1 --no-deps)
-target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
 
 # Keep the default Wine prefix outside the repository so default %LOCALAPPDATA%
 # cache/data directories always satisfy MacBox's external-data policy.
@@ -155,4 +176,4 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
-exec "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@"
+exec "$WINE" "$run_exe" "$@"

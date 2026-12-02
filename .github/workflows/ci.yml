@@ -17,18 +17,18 @@ env:
 
 jobs:
   policy:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - run: cargo run --locked -p xtask -- policy
 
-  test-macos:
-    runs-on: macos-latest
+  test-host:
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - name: Workspace tests (macOS)
+      - name: Workspace tests (host)
         run: cargo test --workspace --locked
 
   check-windows:
@@ -44,7 +44,7 @@ jobs:
       - name: Clippy correctness (all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D clippy::correctness
       # Headless GitHub Windows VMs lack a physical D3D12 GPU (WARP triggers
-      # DXGI_ERROR_DEVICE_REMOVED under concurrent gdk-gpu tests), so run all
-      # non-GPU crates on Windows while gdk-gpu host tests run in test-macos.
-      - name: Non-GPU workspace tests (Windows)
-        run: cargo test --workspace --exclude gdk-gpu --locked
+      # device removal / access violations in D3D12 tests). Run all non-D3D12
+      # crates on Windows while full workspace unit tests run in test-host.
+      - name: Non-D3D12 workspace tests (Windows)
+        run: cargo test --workspace --exclude gdk-gpu --exclude gdk-shader --locked

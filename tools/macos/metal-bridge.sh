@@ -165,7 +165,9 @@ static void init_cache(void)
     buf[o] = 0;
     if (raw[i] || buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    // v2: dropped converter compatibility flag 0x100 on Apple 9; cached IR
+    // and binary archives compiled with the old flags must not be reused.
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d", gpu_family];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -1384,6 +1386,9 @@ static void configure(IRCompiler *compiler)
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32 | 0x100;
+    // Apple 9: 0x100 breaks output of the whole vertex+pixel pipeline
+    // (scenes render as flat colour), so it is cleared there only.
+    if (family == 1009) flags &= ~(uint64_t)0x100;
     if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
     if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);

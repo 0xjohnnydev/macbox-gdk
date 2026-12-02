@@ -31,11 +31,13 @@ impl Memory {
         Memory { at: at.cast(), len }
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
         // SAFETY: our committed pages; tests read them only when the GPU is done.
         unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn words(&self) -> &mut [u32] {
         // SAFETY: as `bytes`; the allocation is page-aligned.
         unsafe { std::slice::from_raw_parts_mut(self.at.cast(), self.len / 4) }

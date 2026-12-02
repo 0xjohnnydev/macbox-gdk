@@ -7,7 +7,7 @@ MacBox GDK runs Xbox Series X|S (GDK) executables on Apple Silicon Macs under Ro
 Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 1. Installs required build tools via Homebrew (`rustup`, `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf`).
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
-3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the patches in `tools/macos/patches/`. These include virtual-memory fixes and a CoreAudio fix that skips the WASAPI event timer for polling streams.
+3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, and skipping the WASAPI CoreAudio event timer for polling streams).
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
 5. Builds `gdk-run.exe`.
 
@@ -89,3 +89,11 @@ tools/macos/test-metal.sh
 ```
 
 The Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
+
+To check Wine's NT object-directory enumeration under Rosetta, run the synthetic probe:
+
+```bash
+tools/macos/tests/query-directory.sh
+```
+
+The probe checks continuation, end-of-directory, and restart when the Windows x64 caller leaves a nonzero padding byte next to the restart flag.

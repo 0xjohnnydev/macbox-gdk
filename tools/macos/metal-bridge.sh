@@ -1383,7 +1383,7 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
+    if (family < 1010) flags |= 8 | 32;
     if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
     if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);

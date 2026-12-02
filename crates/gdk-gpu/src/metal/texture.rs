@@ -208,22 +208,26 @@ pub(crate) fn forget_at(memory: u64) {
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
-    // Size the texture cache budget from the GPU's recommended working set so
-    // large unified-memory Macs keep streamed textures warm instead of
-    // panic-evicting unused textures during loading and camera movement.
+    // Size the texture cache budget from both the emulated console's memory
+    // footprint and the host GPU's recommended working set: large enough to
+    // keep initial-load and active-area textures warm (0 load-time evictions),
+    // yet bounded so long movement sessions never push wired Metal residency
+    // into kernel memory pressure on top of wrapped title memory buffers.
     let ws = super::working_set();
+    let console_ram: u64 = match crate::console::current() {
+        crate::console::Console::SeriesX => 14 << 30,
+        crate::console::Console::SeriesS => 8 << 30,
+    };
     let (unused_high, unused_low, total_high, hard_high) = if ws > 0 {
-        let uh = (ws / 6).clamp(1 << 30, 8 << 30);
+        let uh = (console_ram / 4).min(ws / 8).clamp(1 << 30, 3 << 30);
         let ul = uh / 2;
-        let th = (ws * 3 / 8).clamp(4 << 30, 20 << 30);
-        let hh = (ws * 5 / 8).max(th);
+        let th = (console_ram * 3 / 4).min(ws / 4).clamp(4 << 30, 10 << 30);
+        let hh = th.saturating_add(2 << 30).min(ws * 3 / 8).max(th);
         (uh, ul, th, hh)
     } else {
-        let th: u64 = match crate::console::current() {
-            crate::console::Console::SeriesX => 12 << 30,
-            crate::console::Console::SeriesS => 8 << 30,
-        };
-        (2 << 30, 1 << 30, th, th.saturating_add(4 << 30))
+        let uh = (console_ram / 4).clamp(1 << 30, 3 << 30);
+        let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
+        (uh, uh / 2, th, th.saturating_add(2 << 30))
     };
     let (live_b, unused_b, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
@@ -243,7 +247,7 @@ pub(crate) fn evict_unused(frame: u64) {
         if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
             return;
         }
-        let min_age: u64 = if lb + ub > total_high { 120 } else { 600 };
+        let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         for (&k, t) in m {
             if t.target || t.live_slots.load(Ordering::Acquire) > 0 {
@@ -258,7 +262,7 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     let over_hard = live_b + unused_b > hard_high;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
-    let min_age: u64 = if live_b + unused_b > total_high { 120 } else { 600 };
+    let min_age: u64 = if live_b + unused_b > total_high { 60 } else { 300 };
     // Spread normal LRU trimming across calls so releasing thousands of cold
     // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
     let max_evict = if over_hard { usize::MAX } else { 256 };
@@ -305,6 +309,98 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         drop(evicted);
     }
+}
+
+/// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
+pub(crate) fn debug_stats() -> String {
+    let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = map.as_ref() else {
+        return "tex=empty".into();
+    };
+    let (mut t_cnt, mut t_b) = (0u64, 0u64);
+    let (mut l_cnt, mut l_b) = (0u64, 0u64);
+    let (mut u_cnt, mut u_b) = (0u64, 0u64);
+    let (mut z_cnt, mut z_b) = (0u64, 0u64);
+    let (mut mm_cnt, mut mm_full, mut mm_need) = (0u64, 0u64, 0u64);
+    let (mut un_cnt, mut un_b) = (0u64, 0u64);
+    let (mut uploaded_b, mut h0_b, mut unmap_b, mut zero_sub_b, mut unwrapped_z_b, mut trim_save_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut live_ranges: Vec<(usize, usize)> = Vec::new();
+    for t in m.values() {
+        if t.target {
+            t_cnt += 1;
+            t_b += t.est_bytes;
+            continue;
+        }
+        let is_live = t.live_slots.load(Ordering::Relaxed) > 0;
+        if is_live {
+            l_cnt += 1;
+            l_b += t.est_bytes;
+            live_ranges.push((t.memory, t.memory.saturating_add(t.est_bytes as usize)));
+        } else {
+            u_cnt += 1;
+            u_b += t.est_bytes;
+        }
+        let tried = t.tried.load(Ordering::Relaxed);
+        if !tried {
+            un_cnt += 1;
+            un_b += t.est_bytes;
+        } else if let Ok(st) = t.state.try_lock() {
+            if st.hashes.iter().all(|&h| h <= 1) {
+                z_cnt += 1;
+                z_b += t.est_bytes;
+            }
+            if is_live {
+                let mut first_active = u32::MAX;
+                let mips = t.mips.max(1);
+                for (sub, &(a, b)) in t.spans.iter().enumerate() {
+                    let sz = b.saturating_sub(a) as u64;
+                    let h = st.hashes.get(sub).copied().unwrap_or(0);
+                    if h > 1 {
+                        uploaded_b += sz;
+                        first_active = first_active.min(sub as u32 % mips);
+                    } else if h == 0 {
+                        h0_b += sz;
+                    } else if all_pages_unmapped(&st.unmapped, t.memory + a, t.memory + b) {
+                        unmap_b += sz;
+                    } else {
+                        zero_sub_b += sz;
+                        if super::memory::range_unwrapped(t.memory + a, t.memory + b) {
+                            unwrapped_z_b += sz;
+                        }
+                    }
+                }
+                if first_active > 0 && first_active < mips {
+                    let shift = (first_active * 2).min(30);
+                    let need = (t.est_bytes >> shift).max(4096);
+                    trim_save_b += t.est_bytes.saturating_sub(need);
+                }
+            }
+        }
+        let mv = t.min_viewed_mip.load(Ordering::Relaxed);
+        if mv > 0 && mv < u8::MAX && u32::from(mv) < t.mips {
+            mm_cnt += 1;
+            mm_full += t.est_bytes;
+            let shift = (u32::from(mv) * 2).min(30);
+            mm_need += (t.est_bytes >> shift).max(4096);
+        }
+    }
+    live_ranges.sort_unstable_by_key(|&(s, _)| s);
+    let (mut uniq_b, mut cur_s, mut cur_e) = (0u64, 0usize, 0usize);
+    for (s, e) in live_ranges {
+        if s > cur_e {
+            uniq_b += (cur_e - cur_s) as u64;
+            cur_s = s;
+            cur_e = e;
+        } else {
+            cur_e = cur_e.max(e);
+        }
+    }
+    uniq_b += (cur_e - cur_s) as u64;
+    let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    format!(
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+    )
 }
 /// Textures a heap views: brought up to date before the frame's first
 /// submission ([`refresh_viewed`]).
@@ -1622,6 +1718,9 @@ impl MetalTexture {
                 let v = self.min_viewed_mip.load(Ordering::Acquire);
                 if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
             };
+            // Inside direct Metal physical-page reservations, unwrapped pages
+            // are detached zeroed pages: skip copying and hashing them.
+            let in_direct_res = crate::watch::in_metal_physical_reservation(memory, len);
             // On re-uploads, hash each touched 64 KiB page slice belonging to this
             // texture first so false-dirty, shared-page and unchanged re-faults
             // skip detiling and GPU blits altogether.
@@ -1639,17 +1738,19 @@ impl MetalTexture {
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
                 if !dirty_pis.is_empty() {
-                    ensure_tiled(&mut tiled_vec);
-                    let tiled = &mut tiled_vec[..len];
                     for pi in dirty_pis {
                         let p = first_page + pi;
                         let (off_lo, off_hi) = page_range(pi);
                         if off_lo >= off_hi {
                             continue;
                         }
-                        let new_hash = if st.unmapped.contains(&p) {
+                        let new_hash = if st.unmapped.contains(&p)
+                            || (in_direct_res && super::memory::range_unwrapped(memory + off_lo, memory + off_hi))
+                        {
                             1
                         } else {
+                            ensure_tiled(&mut tiled_vec);
+                            let tiled = &mut tiled_vec[..len];
                             crate::host::copy_mapped(
                                 tiled[off_lo..off_hi].as_mut_ptr(),
                                 (memory + off_lo) as *const u8,
@@ -1684,7 +1785,8 @@ impl MetalTexture {
                     continue;
                 }
                 let (a, b) = span(sub);
-                let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b);
+                let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b)
+                    || (in_direct_res && super::memory::range_unwrapped(memory + a, memory + b));
                 if !tried || st.hashes[sub] == 0 {
                     if unmapped_all {
                         st.hashes[sub] = 1;

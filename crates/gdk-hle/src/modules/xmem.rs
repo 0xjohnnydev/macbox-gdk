@@ -1459,6 +1459,23 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             return false;
         }
     }
+    // Register Metal wraps before `title_memory_remapped` notifies write-watch
+    // trackers, so concurrent texture refreshes never treat newly mapped pages
+    // as detached/unwrapped zeros.
+    if let Some(metal) = &slice.section.metal {
+        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+        gdk_gpu::physical_mapped_metal(
+            base,
+            len,
+            handle,
+            offset,
+            gpu,
+            Arc::as_ptr(&slice.section) as usize,
+            slice.index,
+        );
+    } else {
+        gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    }
     // New contents, read-write: the GPU side's copies no longer guard it.
     gdk_gpu::title_memory_remapped(base, len);
     // mac: stage 2's counts of pages at two or more addresses, if kept.
@@ -1475,21 +1492,6 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     }
     if counting {
         gdk_gpu::physical_shown_changed(twice);
-    }
-    // mac: `MACBOX_PHYSICAL_RUNS` counts what refreshes copy from runs of a section's pages.
-    if let Some(metal) = &slice.section.metal {
-        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-        gdk_gpu::physical_mapped_metal(
-            base,
-            len,
-            handle,
-            offset,
-            gpu,
-            Arc::as_ptr(&slice.section) as usize,
-            slice.index,
-        );
-    } else {
-        gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
     }
     // mac: stage 2's GPU side (`=gpu`): the tiles the view's pages are.
     if gdk_gpu::physical_gpu_mode() {
@@ -1661,19 +1663,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    let mut views: Vec<(usize, usize, Slice)> = Vec::with_capacity(hit.len());
+    let mut metal_ranges: Vec<(usize, usize)> = Vec::new();
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
-            continue;
-        };
+        if let Some((size, slice)) = physical.views.remove(&at) {
+            if slice.section.metal.is_some() {
+                metal_ranges.push((at, size));
+            }
+            views.push((at, size, slice));
+        }
+    }
+    let batch_wait_serial = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
+    if let Some(serial) = batch_wait_serial {
+        max_wait_serial = max_wait_serial.max(serial);
+    }
+    for (at, size, slice) in views {
         if let Some(metal) = &slice.section.metal
             && in_direct_reservation(at, size)
         {
             let lo = at.max(base);
             let hi = (at + size).min(end);
-            let wait_serial = gdk_gpu::metal_memory_unmapping_physical(at, size);
-            if let Some(serial) = wait_serial {
-                max_wait_serial = max_wait_serial.max(serial);
-            }
+            let wait_serial = batch_wait_serial;
             gdk_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -1750,7 +1760,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
             continue;
         }
         let wait_serial = if slice.section.metal.is_some() {
-            gdk_gpu::metal_memory_unmapping_physical(at, size)
+            batch_wait_serial
         } else {
             gdk_gpu::metal_memory_unmapping(at, size);
             None

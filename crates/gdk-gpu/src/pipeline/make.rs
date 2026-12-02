@@ -227,7 +227,21 @@ fn graphics_budget() -> Duration {
         std::env::var("MACBOX_GRAPHICS_BUDGET_MS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(25)
+            .unwrap_or(12)
+    }))
+}
+
+/// Live-gameplay (`frame >= 300`) per-frame wait budget for compute pipelines,
+/// so fast/cached compute shaders finish synchronously while multi-hundred-ms
+/// newly encountered zone compute shaders compile on background workers instead
+/// of freezing the render thread for 500 ms. Override with `MACBOX_COMPUTE_BUDGET_MS`.
+fn compute_budget() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("MACBOX_COMPUTE_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(20)
     }))
 }
 
@@ -320,8 +334,8 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let budget = if p.graphics.is_some() && frame >= 300 {
-        graphics_budget()
+    let budget = if frame >= 300 {
+        if p.graphics.is_some() { graphics_budget() } else { compute_budget() }
     } else {
         BUDGET
     };

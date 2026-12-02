@@ -267,6 +267,16 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     }
 }
 
+/// Batched version of [`metal_memory_unmapping_physical`] for multi-view unmaps.
+#[cfg(windows)]
+pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+    if metal::on() && !ranges.is_empty() {
+        metal::memory::unwrap_deferred_batch(ranges)
+    } else {
+        None
+    }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {

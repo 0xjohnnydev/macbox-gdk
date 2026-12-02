@@ -783,6 +783,12 @@ fn metal_physical_reservation_end(at: usize) -> Option<usize> {
     map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end))
 }
 
+/// Returns true if `[at, at + len)` lies wholly inside a direct-mapped Metal
+/// physical-page reservation (where unwrapped pages are zeroed detached pages).
+pub(crate) fn in_metal_physical_reservation(at: usize, len: usize) -> bool {
+    len > 0 && metal_physical_reservation_end(at).is_some_and(|end| at.saturating_add(len) <= end)
+}
+
 fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{
         GetWriteWatch, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,

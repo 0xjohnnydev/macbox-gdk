@@ -830,6 +830,39 @@ pub(crate) fn forgotten() -> u64 {
     FORGOTTEN.load(Ordering::Relaxed)
 }
 
+/// Returns true if any live descriptor-heap slot currently references `wrap_id`.
+/// Caller must hold `crate::metal::memory::BUILDING.write()` so no concurrent
+/// `sync_ranges` / `mirror` can install a new reference while checking.
+pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
+    let chunks: Vec<(usize, u32)> = {
+        let guard = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = guard.as_ref().and_then(|u| u.get(&wrap_id)) else {
+            return false;
+        };
+        list.iter().copied().collect()
+    };
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    for (heap, chunk) in chunks {
+        let Some(h) = heaps.get(&heap) else {
+            continue;
+        };
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+        for slot in first..last {
+            if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id {
+                return true;
+            }
+        }
+    }
+    if let Some(map) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&wrap_id);
+    }
+    false
+}
+
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
 /// until made again (a typed view's texture buffer and the wrap's GPU
 /// addresses are gone).
@@ -863,6 +896,7 @@ fn forget_uses(wrap_id: u64) {
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
 }

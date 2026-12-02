@@ -507,6 +507,15 @@ impl Metal {
                 completed = self.completed(),
                 "metal frame summary"
             );
+            if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {
+                tracing::info!(
+                    frame,
+                    cpu = %queue::take_phase_stats(frames),
+                    tex = %texture::debug_stats(),
+                    mem = %memory::debug_stats(),
+                    "metal memory breakdown"
+                );
+            }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }
     }

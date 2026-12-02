@@ -218,8 +218,12 @@ fn note_present_on_submit(frame: u64) {
     if super::metal().is_none() {
         return;
     }
+    let t0 = stats_timing_on().then(std::time::Instant::now);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
     super::memory::reap(frame, last);
+    if let Some(t0) = t0 {
+        REAP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
@@ -358,6 +362,7 @@ fn pump(s: &mut State) {
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
@@ -389,11 +394,16 @@ fn pump(s: &mut State) {
                 {
                     None
                 } else {
+                    let t0 = stats_timing_on().then(std::time::Instant::now);
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
                         })
                     });
+                    if let Some(t0) = t0 {
+                        RESOLVE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
+                    }
                     o.pins.extend_from(resolved_pins);
                     res
                 };
@@ -506,15 +516,24 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    let timed = stats_timing_on();
     // Pay completed GPU work first so `finish_downloads` / `texback` writes
     // are visible to `sync_heaps` and `upload_viewed` on this same frame.
+    let t0 = timed.then(std::time::Instant::now);
     complete();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
     super::pages::drain_bitmap();
+    if let Some(t0) = t0 {
+        COMPLETE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
+    let t1 = timed.then(std::time::Instant::now);
     crate::descriptor::sync_heaps();
+    if let Some(t1) = t1 {
+        SYNC_HEAPS_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     upload_viewed();
     let mut s = state();
     for &list in lists {
@@ -528,6 +547,35 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_FULL_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_UNTRIED_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_UNTRIED_CALLS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_SEGS: AtomicU64 = AtomicU64::new(0);
+static REAP_NS: AtomicU64 = AtomicU64::new(0);
+
+fn stats_timing_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0"))
+}
+
+/// Takes per-frame CPU phase timings (only meaningful when `MACBOX_METAL_STATS` is set).
+pub(crate) fn take_phase_stats(frames: f64) -> String {
+    let f = frames.max(1.0);
+    let comp = COMPLETE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let sync = SYNC_HEAPS_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let up_full = UPLOAD_FULL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let up_un = UPLOAD_UNTRIED_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let up_un_n = UPLOAD_UNTRIED_CALLS.swap(0, Ordering::Relaxed) as f64 / f;
+    let res = RESOLVE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let res_n = RESOLVE_SEGS.swap(0, Ordering::Relaxed) as f64 / f;
+    let reap = REAP_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    format!(
+        "comp={comp:.2}ms sync={sync:.2}ms up_full={up_full:.2}ms up_un={up_un:.2}ms({up_un_n:.1}) resolve={res:.2}ms({res_n:.1}segs) reap={reap:.2}ms"
+    )
+}
 
 /// The CPU time spent bringing viewed textures up to date since the last call.
 pub(crate) fn take_upload_ns() -> u64 {
@@ -568,7 +616,16 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
-    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed().as_nanos() as u64;
+    UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+    if stats_timing_on() {
+        if full {
+            UPLOAD_FULL_NS.fetch_add(elapsed, Ordering::Relaxed);
+        } else {
+            UPLOAD_UNTRIED_NS.fetch_add(elapsed, Ordering::Relaxed);
+            UPLOAD_UNTRIED_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if uploads.is_empty() {
         return;
     }

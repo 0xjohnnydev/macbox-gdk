@@ -38,7 +38,7 @@ if ! tools/macos/test-wine.sh -p gdk-gpu --lib metal:: -- --test-threads=1 --noc
     exit 1
 fi
 cat "$log"
-if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 60 passed; 0 failed; 0 ignored;' "$log"; then
-    echo "The complete set of 60 Metal tests must run without skips." >&2
+if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 64 passed; 0 failed; 0 ignored;' "$log"; then
+    echo "The complete set of 64 Metal tests must run without skips." >&2
     exit 1
 fi

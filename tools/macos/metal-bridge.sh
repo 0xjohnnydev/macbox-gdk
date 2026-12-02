@@ -2400,6 +2400,11 @@ struct mfx_spatial_key {
     MTLFXSpatialScalerColorProcessingMode mode;
 };
 static id<MTLFXTemporalScaler> mfx_temporal;
+// Set once a MetalFX temporal command buffer timed out on the GPU (seen on
+// some Apple GPUs; cause not established): later temporal upscales take the
+// spatial path, so one timeout does not repeat every frame until the GPU
+// ignores all of this process's submissions.
+static _Atomic int mfx_temporal_off;
 static struct mfx_temporal_key mfx_temporal_k;
 static id<MTLFXSpatialScaler> mfx_spatial;
 static struct mfx_spatial_key mfx_spatial_k;
@@ -3823,8 +3828,14 @@ static NTSTATUS submit(void *p)
                     [cb_retain addObject:color_view];
                 }
                 int did_mfx = 0;
+                int temporal_off = atomic_load(&mfx_temporal_off);
+                if (temporal_off && mfx_temporal) {
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    [cb_retain addObject:mfx_temporal];
+                    mfx_temporal = nil;
+                }
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
-                if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]) {
+                if (umode == 0 && !temporal_off && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]) {
                     int auto_exp = ((uflags & 0x20ull) != 0) || !exp_tex;
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;
@@ -3956,6 +3967,9 @@ static NTSTATUS submit(void *p)
                                         fprintf(stderr, "macbox_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     }
+                                    if (done.error.code == MTLCommandBufferErrorTimeout && atomic_exchange(&mfx_temporal_off, 1) == 0)
+                                        fprintf(stderr, "macbox_metal: MetalFX temporal timed out on the GPU; "
+                                                "upscaling with MetalFX spatial for the rest of the run\n");
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);

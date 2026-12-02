@@ -311,9 +311,16 @@ struct stream_stats {
     u64 dispatches, draws, mesh_draws;
     u64 ind_c_batches, ind_c_calls, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_r, sync_depth, clear_uav, res_commits;
+    u64 enc_cpu_ns;
     u64 last_report_ns;
 };
 static struct stream_stats gstats;
+static _Atomic u64 gstats_gpu_gap_ns;
+static _Atomic u64 gstats_gpu_gap_n02;
+static _Atomic u64 gstats_gpu_gap_n2;
+static _Atomic u64 gstats_gpu_gap_max_ns;
+static double gstats_last_gpu_end;
+static os_unfair_lock gstats_gap_lock = OS_UNFAIR_LOCK_INIT;
 
 enum {
     GPROF_COMP_TITLE = 0,
@@ -445,10 +452,15 @@ static void stats_maybe_report_locked(void)
     u64 res_allocs = residency ? residency.allocationCount : 0;
     u64 res_bytes = residency ? residency.allocatedSize : 0;
     os_unfair_lock_unlock(&residency_lock);
+    u64 gap_ns = atomic_exchange(&gstats_gpu_gap_ns, 0);
+    u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
+    u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
+    u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
             "bar(c=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f "
+            "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
@@ -457,7 +469,9 @@ static void stats_maybe_report_locked(void)
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
             gstats.barriers_c / f, gstats.barriers_r / f,
             gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f,
-            gstats.res_commits / f, (gstats.tlab_bytes / f) / 1024.0,
+            gstats.res_commits / f, (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
+            gap_n02 / f, gap_n2 / f, gap_max * 1e-6,
+            (gstats.tlab_bytes / f) / 1024.0,
             res_allocs, res_bytes / 1073741824.0,
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses));
@@ -1264,23 +1278,36 @@ static int load_converter(char *err, size_t errlen)
     return ok;
 }
 
+static int fast_ir_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("MACBOX_METAL_FAST_IR");
+        mode = (v && v[0]) ? atoi(v) : 0;
+    }
+    return mode;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
 static void configure(IRCompiler *compiler)
 {
     int family = gpu_family;
-    int yield = (family == 1009 || family == 1010);
+    int fast = fast_ir_mode();
+    int yield = (fast == 0) && (family == 1009 || family == 1010);
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32 | 0x100;
+    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
+    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, 1);
-    if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast >= 2 ? 0 : 1);
+    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast >= 2 ? 0 : 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
@@ -1326,6 +1353,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+    int fast = fast_ir_mode();
+    if (fast) {
+        uint32_t fv = (uint32_t)fast;
+        CC_SHA256_Update(&ctx, &fv, sizeof(fv));
+    }
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
@@ -2378,14 +2410,19 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
-        // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
-        // and prevent races when a title dispatches back-to-back compute passes
-        // on the same UAV without an intervening UAV barrier.
-        // `MACBOX_METAL_SERIAL_COMPUTE=0` opts back into concurrent dispatch.
+        // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
+        // - default (`pipeline`): `MTLDispatchTypeConcurrent` with an automatic
+        //   memory barrier whenever the compute pipeline changes (matching
+        //   per-pass ordering while allowing consecutive same-pipeline /
+        //   indirect compute dispatches to overlap across GPU cores).
+        // - `1`: strict `MTLDispatchTypeSerial` (drains after every dispatch).
+        // - `0`: full `MTLDispatchTypeConcurrent` (only explicit barriers sync).
         static int serial_compute = -1;
         if (serial_compute < 0) {
             const char *v = getenv("MACBOX_METAL_SERIAL_COMPUTE");
-            serial_compute = (!v || strcmp(v, "0") != 0);
+            if (!v || !v[0] || strcmp(v, "pipeline") == 0) serial_compute = 2;
+            else if (strcmp(v, "0") == 0) serial_compute = 0;
+            else serial_compute = 1;
         }
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
@@ -2395,6 +2432,7 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         int st_on = stats_enabled();
+        u64 st_enc_t0 = st_on ? now_ns() : 0;
         u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
@@ -2429,7 +2467,7 @@ static NTSTATUS submit(void *p)
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
-                cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                cpd.dispatchType = (serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb; \
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)gprof_nsamp; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(gprof_nsamp + 1); \
@@ -2438,7 +2476,7 @@ static NTSTATUS submit(void *p)
                 gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
-                compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+                compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
             [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; }
@@ -2666,6 +2704,10 @@ static NTSTATUS submit(void *p)
                     }
                     if (off == ~0ull) break;
                     if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
+                    if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        compute_dirty = 0;
+                    }
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -2732,6 +2774,10 @@ static NTSTATUS submit(void *p)
                 if (len != 12) { ok = 0; break; }
                 if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[0]) { END_COMPUTE }
                 COMPUTE
+                if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[0]) {
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    compute_dirty = 0;
+                }
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
@@ -3513,6 +3559,7 @@ static NTSTATUS submit(void *p)
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
             gstats.res_commits += st_rcom;
+            gstats.enc_cpu_ns += now_ns() - st_enc_t0;
         }
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
@@ -3547,6 +3594,22 @@ static NTSTATUS submit(void *p)
                 u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                 atomic_fetch_add(gpu_word, cb_ns);
                 if (gprof_sb && recs_heap) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                if (st_on) {
+                    os_unfair_lock_lock(&gstats_gap_lock);
+                    if (gstats_last_gpu_end > 0.0 && done.GPUStartTime > gstats_last_gpu_end) {
+                        double gap = done.GPUStartTime - gstats_last_gpu_end;
+                        if (gap < 1.0) {
+                            u64 gn = (u64)(gap * 1e9);
+                            atomic_fetch_add(&gstats_gpu_gap_ns, gn);
+                            if (gn > 200000ull) atomic_fetch_add(&gstats_gpu_gap_n02, 1);
+                            if (gn > 2000000ull) atomic_fetch_add(&gstats_gpu_gap_n2, 1);
+                            u64 prev_max = atomic_load(&gstats_gpu_gap_max_ns);
+                            while (gn > prev_max && !atomic_compare_exchange_weak(&gstats_gpu_gap_max_ns, &prev_max, gn)) {}
+                        }
+                    }
+                    if (done.GPUEndTime > gstats_last_gpu_end) gstats_last_gpu_end = done.GPUEndTime;
+                    os_unfair_lock_unlock(&gstats_gap_lock);
+                }
             }
             if (gprof_sb && recs_heap) {
                 if (done.status == MTLCommandBufferStatusCompleted && nsamp_cap > 0) {

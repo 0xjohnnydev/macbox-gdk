@@ -11,6 +11,11 @@ Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
 5. Builds `gdk-run.exe`.
 
+To verify the CoreAudio timer patch, run `tools/macos/tests/coreaudio-event-timer.sh`
+with MinGW-w64 installed and a default audio output device available. Set
+`WINE` to test a specific CrossOver executable. Pass `--expect-unpatched` to
+check the original timer counts on an unpatched CrossOver 26.3.0 runtime.
+
 ## Running a GDK Executable
 
 `tools/macos/run.sh` defaults to `MACBOX_GPU=metal`, builds `target/metal` automatically if missing or outdated, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:

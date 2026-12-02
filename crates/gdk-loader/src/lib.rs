@@ -28,6 +28,7 @@ pub mod wide;
 #[cfg(windows)]
 mod patch;
 pub mod prepare;
+#[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -1657,7 +1657,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let mut lowered = lower(&Parts {
+        let lowered = lower(&Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -1685,7 +1685,8 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         if let Ok(mut v) = crate::emit::validator::Validator::load(
             crate::emit::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut lowered.dxil).unwrap();
+            let mut dxil = lowered.dxil;
+            v.validate(&mut dxil).unwrap();
         }
     }
 }

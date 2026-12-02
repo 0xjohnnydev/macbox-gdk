@@ -996,7 +996,7 @@ impl Layout {
         // or microtile-row-aligned bands (including parallel bands and partial rows).
         if microtiles()
             && let Buffers::Detile { tiled, linear } = &mut copy
-            && self.detile_microtiles_rows(tiled, linear, m, first, row_pitch, row_range.clone(), y_base)
+            && self.detile_microtiles_rows(tiled, linear, m, first, row_pitch, (row_range.clone(), y_base))
         {
             MICROTILE_COUNT.fetch_add(1, Relaxed);
             return Ok(());
@@ -1029,7 +1029,7 @@ impl Layout {
     /// ([`Layout::walk`]'s checks).
     #[cfg(test)]
     fn detile_microtiles(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, pitch: usize) -> bool {
-        self.detile_microtiles_rows(src, dst, m, slice, pitch, 0..m.height, 0)
+        self.detile_microtiles_rows(src, dst, m, slice, pitch, (0..m.height, 0))
     }
 
     fn detile_microtiles_rows(
@@ -1039,8 +1039,7 @@ impl Layout {
         m: &Mip,
         slice: u32,
         pitch: usize,
-        row_range: std::ops::Range<u32>,
-        y_base: u32,
+        (row_range, y_base): (std::ops::Range<u32>, u32),
     ) -> bool {
         if self.thick || m.depth != 1 || m.tail.is_some() {
             return false;
@@ -2622,7 +2621,7 @@ mod tests {
                     assert_eq!(run(false), run(true), "{swizzle:?} {n}B rows={rows:?}");
                     let mut scratch = vec![0u8; len];
                     assert!(
-                        l.detile_microtiles_rows(&tiled, &mut scratch, m, 0, pitch, rows.clone(), rows.start),
+                        l.detile_microtiles_rows(&tiled, &mut scratch, m, 0, pitch, (rows.clone(), rows.start)),
                         "{swizzle:?} {n}B rows={rows:?} should use microtile band fast path"
                     );
                 }

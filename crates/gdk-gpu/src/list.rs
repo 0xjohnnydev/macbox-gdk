@@ -3084,6 +3084,21 @@ void main(uint3 g : SV_GroupID) {
         }
     }
 
+    // Forward the real argument registers unchanged. A normal, typed call
+    // supplies the ABI's stack frame (including Win64 shadow space); this
+    // leaf thunk doesn't adjust the stack or need an unwind prologue.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    unsafe extern "system" fn upload_with_dirty_halves(_: This, _: u64, _: u64) -> *mut u8 {
+        std::arch::naked_asm!("jmp {}", sym allocate_upload);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(naked)]
+    unsafe extern "system" fn upload_with_dirty_halves(_: This, _: u64, _: u64) -> *mut u8 {
+        std::arch::naked_asm!("b {}", sym allocate_upload);
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -3125,39 +3140,15 @@ void main(uint3 g : SV_GroupID) {
             "not a power of two"
         );
         // A caller passing 32-bit arguments may leave stale high halves.
-        // Call at the register level, rather than through a Rust function
-        // pointer with a different signature.
+        // The tail thunk preserves the full input registers without calling
+        // through a Rust function pointer with a different signature.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            let size = 0xdead_0000_0000_0040u64;
-            let alignment = 0xbeef_0000_0000_0100u64;
-            let q: *mut u8;
-            // SAFETY: `list` is live; the ABI's argument registers carry
-            // the declared low 32 bits, and its caller-saved registers and
-            // return register are declared. Win64 also needs shadow space.
-            unsafe {
-                #[cfg(all(target_arch = "x86_64", windows))]
-                std::arch::asm!(
-                    "sub rsp, 32", "call {upload}", "add rsp, 32",
-                    upload = sym allocate_upload,
-                    in("rcx") list, in("rdx") size, in("r8") alignment,
-                    lateout("rax") q, clobber_abi("C"),
-                );
-                #[cfg(all(target_arch = "x86_64", not(windows)))]
-                std::arch::asm!(
-                    "call {upload}",
-                    upload = sym allocate_upload,
-                    in("rdi") list, in("rsi") size, in("rdx") alignment,
-                    lateout("rax") q, clobber_abi("C"),
-                );
-                #[cfg(target_arch = "aarch64")]
-                std::arch::asm!(
-                    "bl {upload}",
-                    upload = sym allocate_upload,
-                    inlateout("x0") list => q, in("x1") size, in("x2") alignment,
-                    clobber_abi("C"),
-                );
-            }
+            // SAFETY: `list` is live. The low 32 bits carry size 64 and
+            // alignment 256 in the allocator's normal argument registers.
+            let q = unsafe {
+                upload_with_dirty_halves(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100)
+            };
             assert!(!q.is_null() && (q as usize).is_multiple_of(0x100));
         }
         assert_eq!(reset(list, allocator, null), S_OK);

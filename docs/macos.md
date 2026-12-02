@@ -7,7 +7,7 @@ MacBox GDK runs Xbox Series X|S (GDK) executables on Apple Silicon Macs under Ro
 Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 1. Installs required build tools via Homebrew (`rustup`, `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf`).
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
-3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the virtual-memory patches in `tools/macos/patches/`.
+3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the patches in `tools/macos/patches/`. These include virtual-memory fixes and a CoreAudio fix that skips the WASAPI event timer for polling streams.
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
 5. Builds `gdk-run.exe`.
 

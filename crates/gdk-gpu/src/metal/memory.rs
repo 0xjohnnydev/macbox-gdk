@@ -680,6 +680,7 @@ struct CachedWrap {
     handle: Handle,
     id: Option<u32>,
     wrap_id: u64,
+    is_single: bool,
 }
 
 impl CachedWrap {
@@ -692,21 +693,25 @@ impl CachedWrap {
         handle: 0,
         id: None,
         wrap_id: 0,
+        is_single: false,
     };
 
     #[inline]
-    fn lookup(&self, stamp: u64, va: u64, end_need: u64) -> Option<Place> {
+    fn lookup(&self, stamp: u64, va: u64, end_need: u64) -> Option<(Place, bool)> {
         if self.stamp == stamp && va >= self.start && end_need <= self.end {
             let d = va - self.start;
-            Some(Place {
-                handle: self.handle,
-                offset: self.base_offset + d,
-                wrap_offset: d,
-                gpu: self.base_gpu + d,
-                left: (self.end - va) as usize,
-                id: self.id,
-                wrap_id: self.wrap_id,
-            })
+            Some((
+                Place {
+                    handle: self.handle,
+                    offset: self.base_offset + d,
+                    wrap_offset: d,
+                    gpu: self.base_gpu + d,
+                    left: (self.end - va) as usize,
+                    id: self.id,
+                    wrap_id: self.wrap_id,
+                },
+                self.is_single,
+            ))
         } else {
             None
         }
@@ -788,7 +793,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if let Some(hit) = WRAP_CACHE.with(|c| {
+    if let Some((hit, is_single)) = WRAP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.active == 0 {
             return None;
@@ -813,7 +818,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         None
     }) {
         collect(hit.handle, hit.wrap_id);
-        return Some((hit, true));
+        return Some((hit, is_single));
     }
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let place = find(&map, va as usize);
@@ -839,7 +844,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     };
     if let Some(p) = found {
         collect(p.handle, p.wrap_id);
-        if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
+        if (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.active > 0 {
@@ -854,6 +859,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                         handle: p.handle,
                         id: p.id,
                         wrap_id: p.wrap_id,
+                        is_single,
                     };
                     let set_idx = ((va >> 16) as usize) & (WRAP_CACHE_SETS - 1);
                     if c.sets[set_idx][0].stamp == c.stamp && c.sets[set_idx][0].start == start {
@@ -1928,6 +1934,34 @@ pub(crate) fn range_unwrapped(lo: usize, hi: usize) -> bool {
     !has_overlap(&map, lo, hi - lo)
 }
 
+/// Returns merged, sorted `[start, end)` intervals of live wraps overlapping
+/// `[lo, hi)` under a single `WRAPS.read()` hold so texture refresh can test
+/// many pages and subresources without repeated lock acquisitions.
+pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    if lo >= hi {
+        return Vec::new();
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let start_key = map
+        .range(..=lo)
+        .next_back()
+        .filter(|&(s, w)| s.saturating_add(w.len) > lo)
+        .map_or(lo, |(&s, _)| s);
+    for (&s, w) in map.range(start_key..hi) {
+        let a = s.max(lo);
+        let b = s.saturating_add(w.len).min(hi);
+        if a >= b {
+            continue;
+        }
+        match out.last_mut() {
+            Some((_, end)) if a <= *end => *end = (*end).max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// Diagnostic breakdown of `WRAPS` and `SPANS` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
     let (mut wo_c, mut wo_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64);
@@ -2150,14 +2184,14 @@ mod tests {
             let mut c = c.borrow_mut();
             let s = c.stamp;
             // Two distinct wraps hashing to the same 64 KiB set (2 MiB apart).
-            let a = CachedWrap { stamp: s, start: 0x1000_0000, end: 0x1001_0000, base_offset: 0, base_gpu: 0x1000, handle: 1, id: Some(1), wrap_id: 1 };
-            let b = CachedWrap { stamp: s, start: 0x1020_0000, end: 0x1021_0000, base_offset: 0, base_gpu: 0x2000, handle: 2, id: Some(2), wrap_id: 2 };
+            let a = CachedWrap { stamp: s, start: 0x1000_0000, end: 0x1001_0000, base_offset: 0, base_gpu: 0x1000, handle: 1, id: Some(1), wrap_id: 1, is_single: true };
+            let b = CachedWrap { stamp: s, start: 0x1020_0000, end: 0x1021_0000, base_offset: 0, base_gpu: 0x2000, handle: 2, id: Some(2), wrap_id: 2, is_single: false };
             let set_idx = ((a.start >> 16) as usize) & (WRAP_CACHE_SETS - 1);
             assert_eq!(set_idx, ((b.start >> 16) as usize) & (WRAP_CACHE_SETS - 1));
             c.sets[set_idx][0] = a;
             c.sets[set_idx][1] = b;
-            assert_eq!(c.sets[set_idx][0].lookup(s, 0x1000_0400, 0x1000_0500).map(|p| p.gpu), Some(0x1400));
-            assert_eq!(c.sets[set_idx][1].lookup(s, 0x1020_0800, 0x1020_0900).map(|p| p.gpu), Some(0x2800));
+            assert_eq!(c.sets[set_idx][0].lookup(s, 0x1000_0400, 0x1000_0500).map(|(p, single)| (p.gpu, single)), Some((0x1400, true)));
+            assert_eq!(c.sets[set_idx][1].lookup(s, 0x1020_0800, 0x1020_0900).map(|(p, single)| (p.gpu, single)), Some((0x2800, false)));
             s
         });
         drop(g1);

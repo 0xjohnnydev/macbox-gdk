@@ -12,7 +12,7 @@ use crate::metal::Handle;
 /// Standard chunks are suballocated from Metal's shared buffer heaps.
 const CHUNK_MIB: usize = 8;
 const CHUNK_BYTES: usize = CHUNK_MIB << 20;
-const DEFAULT_IDLE_CHUNKS: usize = 16;
+const DEFAULT_IDLE_CHUNKS: usize = 32;
 
 fn idle_chunk_limit(value: Option<&str>) -> usize {
     value

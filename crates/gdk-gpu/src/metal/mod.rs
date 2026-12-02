@@ -97,6 +97,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
     let calls = 10_000u32;

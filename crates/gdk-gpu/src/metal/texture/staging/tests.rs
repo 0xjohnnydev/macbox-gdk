@@ -1,14 +1,16 @@
-use super::{CHUNK_BYTES, DEFAULT_IDLE_CHUNKS, RawChunk, cache_chunk, idle_chunk_limit};
+use super::{CHUNK_BYTES, CHUNK_MIB, DEFAULT_IDLE_CHUNKS, RawChunk, cache_chunk, idle_chunk_limit};
 
 #[test]
 fn idle_budget_preserves_default_and_never_rounds_up() {
-    assert_eq!(idle_chunk_limit(None), DEFAULT_IDLE_CHUNKS);
+    assert_eq!(idle_chunk_limit(None) * CHUNK_MIB, 256);
     assert_eq!(idle_chunk_limit(Some("invalid")), DEFAULT_IDLE_CHUNKS);
     assert_eq!(idle_chunk_limit(Some("0")), 0);
     assert_eq!(idle_chunk_limit(Some("7")), 0);
     assert_eq!(idle_chunk_limit(Some("16")), 2);
     assert_eq!(idle_chunk_limit(Some("23")), 2);
+    assert_eq!(idle_chunk_limit(Some("128")), 16);
     assert_eq!(idle_chunk_limit(Some("256")), DEFAULT_IDLE_CHUNKS);
+    assert_eq!(idle_chunk_limit(Some("512")), DEFAULT_IDLE_CHUNKS);
 }
 
 #[test]

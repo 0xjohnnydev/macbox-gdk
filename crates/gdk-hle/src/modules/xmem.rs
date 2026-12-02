@@ -730,11 +730,11 @@ fn shown_at(pages: &[usize]) -> Vec<usize> {
 /// Reports writes into physical pages through our own views at every title
 /// view showing them (DirectStorage's page destinations).
 fn report_written(shown: &[usize]) {
+    #[cfg(test)]
     for &page in shown {
-        #[cfg(test)]
         REPORTED.with(|r| r.borrow_mut().push(page));
-        drop(gdk_gpu::kernel_will_write(page, PAGE));
     }
+    gdk_gpu::title_memory_written_pages(shown);
 }
 
 #[cfg(test)]
@@ -1480,15 +1480,21 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     gdk_gpu::title_memory_remapped(base, len);
     // mac: stage 2's counts of pages at two or more addresses, if kept.
     let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
+    let mut aliased: Vec<(usize, Vec<usize>)> = Vec::new();
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
-        // Pages shown elsewhere already: guarded here too if they are there.
-        gdk_gpu::title_memory_aliased(base + k * PAGE, shown);
+        if !shown.is_empty() {
+            aliased.push((base + k * PAGE, shown.clone()));
+        }
         shown.push(base + k * PAGE);
         if counting {
             let [d, e] = gdk_gpu::physical_shown_delta(shown.len() - 1, shown.len());
             twice = [twice[0] + d, twice[1] + e];
         }
+    }
+    // Pages shown elsewhere already: guarded here too if they are there (batched).
+    if !aliased.is_empty() {
+        gdk_gpu::title_memory_aliased_many(&aliased);
     }
     if counting {
         gdk_gpu::physical_shown_changed(twice);

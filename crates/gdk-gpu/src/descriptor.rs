@@ -457,15 +457,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                 cur = next;
                             }
                         }
-                        if slots_n >= 4096 && ranges.len() >= 4 {
-                            use rayon::prelude::*;
-                            let workers = rayon::current_num_threads().clamp(1, 6);
-                            let chunk = ranges.len().div_ceil(workers);
-                            ranges.par_chunks(chunk).for_each(|slice| {
-                                twin.sync_ranges(slice, start, step);
-                            });
-                        } else if !ranges.is_empty() {
-                            twin.sync_ranges(&ranges, start, step);
+                        if !ranges.is_empty() {
+                            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
                         }
                     }
                 }
@@ -535,15 +528,8 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             METAL_SYNC_VQ_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
                         let t_rng = timed.then(std::time::Instant::now);
-                        if slots_n >= 2048 && ranges.len() >= 4 {
-                            use rayon::prelude::*;
-                            let workers = rayon::current_num_threads().clamp(1, 6);
-                            let chunk = ranges.len().div_ceil(workers);
-                            ranges.par_chunks(chunk).for_each(|slice| {
-                                twin.sync_ranges(slice, start, step);
-                            });
-                        } else if !ranges.is_empty() {
-                            twin.sync_ranges(&ranges, start, step);
+                        if !ranges.is_empty() {
+                            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
                         }
                         if let Some(t0) = t_rng {
                             METAL_SYNC_RANGES_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);

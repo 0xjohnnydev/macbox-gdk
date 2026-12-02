@@ -1067,3 +1067,77 @@ fn spatial_upscale_packs_rgb9e5_destinations_backed_by_r32_uint() {
         }
     }
 }
+
+#[test]
+fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
+    let Some(m) = bridge("temporal_upscale_runs_metalfx_and_packs_rgb9e5") else { return };
+    let (in_w, in_h) = (64u32, 64u32);
+    let (out_w, out_h) = (128u32, 128u32);
+    let color = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("RGBA16F color");
+    let depth = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R32_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("R32F depth");
+    let motion = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RG16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("RG16F motion");
+    let dst = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R32_UINT, width: u64::from(out_w), height: u64::from(out_h), usage: 1 | 2 | 16, storage: 0,
+        ..Default::default()
+    }).expect("R32_UINT rgb9e5 dst");
+
+    // Constant HDR color (1.0, 0.5, 0.25, 1.0), constant depth 0.5, zero motion.
+    let mut color_px = vec![0u16; (in_w * in_h * 4) as usize];
+    for px in color_px.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0x3c00, 0x3800, 0x3400, 0x3c00]);
+    }
+    let mut depth_px = vec![0.5f32; (in_w * in_h) as usize];
+    let mut motion_px = vec![0u16; (in_w * in_h * 2) as usize];
+    m.texture_region(color.handle, true, (in_w, in_h), color_px.as_mut_ptr().cast(), (in_w * 8) as usize);
+    m.texture_region(depth.handle, true, (in_w, in_h), depth_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+    m.texture_region(motion.handle, true, (in_w, in_h), motion_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+
+    let errors_before = m.errors();
+    let mut commands = Stream::default();
+    for (frame, jitter) in [(0usize, [0.0f32, 0.0]), (1, [0.25, -0.1667])] {
+        let flags = (0x01u64 | 0x08 | 0x20) | (u64::from(frame == 0) << 16);
+        commands.temporal_upscale(
+            color.handle,
+            depth.handle,
+            motion.handle,
+            0,
+            0,
+            dst.handle,
+            [in_w, in_h],
+            [out_w, out_h],
+            [in_w, in_h],
+            jitter,
+            [1.0, 1.0],
+            1.0,
+            0.0,
+            flags,
+        );
+    }
+    let serial = m.submit(&mut commands).expect("submit temporal upscale");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "temporal upscale timed out");
+    assert_eq!(m.errors(), errors_before, "MetalFX temporal upscale produced GPU errors");
+
+    let mut packed = vec![0u32; (out_w * out_h) as usize];
+    m.texture_region(dst.handle, false, (out_w, out_h), packed.as_mut_ptr().cast(), (out_w * 4) as usize);
+    let unpack = |w: u32| -> [f32; 3] {
+        let scale = f32::exp2(((w >> 27) as i32 - 24) as f32);
+        [(w & 0x1ff) as f32 * scale, ((w >> 9) & 0x1ff) as f32 * scale, ((w >> 18) & 0x1ff) as f32 * scale]
+    };
+    let center = unpack(packed[(64 * out_w + 64) as usize]);
+    let want = [1.0f32, 0.5, 0.25];
+    for c in 0..3 {
+        assert!((center[c] - want[c]).abs() < 0.08, "center={center:?} want={want:?}");
+    }
+    for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+        m.release(h);
+    }
+}

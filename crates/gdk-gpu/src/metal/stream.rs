@@ -63,6 +63,9 @@ pub(crate) enum Kind {
     ExpandRectsIndirect = 26,
     /// Source, destination, active input size and output size.
     SpatialUpscale = 27,
+    /// MetalFX temporal (or spatial) upscaling with depth, motion vectors,
+    /// exposure, reactive mask, jitter, motion scale, and sharpening.
+    TemporalUpscale = 28,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -350,6 +353,47 @@ impl Stream {
 
     pub(crate) fn spatial_upscale(&mut self, src: Handle, dst: Handle, input: [u32; 2], output: [u32; 2]) {
         self.push(Kind::SpatialUpscale, &[src, dst, input[0].into(), input[1].into(), output[0].into(), output[1].into()]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn temporal_upscale(
+        &mut self,
+        color: Handle,
+        depth: Handle,
+        motion: Handle,
+        exposure: Handle,
+        reactive: Handle,
+        dst: Handle,
+        input: [u32; 2],
+        output: [u32; 2],
+        max_render: [u32; 2],
+        jitter: [f32; 2],
+        mv_scale: [f32; 2],
+        pre_exposure: f32,
+        sharpness: f32,
+        flags: u64,
+    ) {
+        let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+        let pack_f32 = |lo: f32, hi: f32| pack_u32(lo.to_bits(), hi.to_bits());
+        self.push(
+            Kind::TemporalUpscale,
+            &[
+                color,
+                depth,
+                motion,
+                exposure,
+                reactive,
+                dst,
+                pack_u32(input[0], input[1]),
+                pack_u32(output[0], output[1]),
+                pack_u32(max_render[0], max_render[1]),
+                pack_f32(jitter[0], jitter[1]),
+                pack_f32(mv_scale[0], mv_scale[1]),
+                pack_f32(pre_exposure, sharpness),
+                flags,
+                0,
+            ],
+        );
     }
 
     /// Begins a render pass on up to 8 colour targets (their clear colours

@@ -194,24 +194,80 @@ pub extern "system" fn CreateWindowExA(
 /// A console title sizes its window to its render target (a console
 /// title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
-/// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches). `MACBOX_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
+/// its client area proportions (accounting for non-client window chrome),
+/// and centred. `MACBOX_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller client
 /// limit without changing the title's render targets.
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+fn fit(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
     let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
+    let chrome = window_chrome(style, ex_style);
+    let fitted = fit_outer_for_client(&area, width, height, chrome, limit);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
+    tracing::info!(
+        width,
+        height,
+        chrome = ?chrome,
+        to = ?fitted,
+        ?limit,
+        "title window fitted to the screen"
+    );
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// Non-client frame dimensions `(width, height)` added around the client area
+/// for `style`/`ex_style`.
+fn window_chrome(style: u32, ex_style: u32) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid zero-initialized RECT; `bMenu` is 0 (false).
+    if unsafe { wm::AdjustWindowRectEx(&mut rect, style, 0, ex_style) } == 0 {
+        return (0, 0);
+    }
+    (
+        (rect.right - rect.left).max(0),
+        (rect.bottom - rect.top).max(0),
+    )
+}
+
+/// Fits a desired client size `(width, height)` with non-client frame `chrome`
+/// into `area` (and optional client `limit`) while preserving the client aspect
+/// ratio. Returns the outer window `(width, height)`.
+fn fit_outer_for_client(
+    area: &RECT,
+    width: i32,
+    height: i32,
+    (chrome_w, chrome_h): (i32, i32),
+    limit: Option<(i32, i32)>,
+) -> (i32, i32) {
+    if width <= 0 || height <= 0 {
+        return (width, height);
+    }
+    let client_area = RECT {
+        left: area.left,
+        top: area.top,
+        right: (area.right - chrome_w).max(area.left),
+        bottom: (area.bottom - chrome_h).max(area.top),
+    };
+    if client_area.right <= client_area.left || client_area.bottom <= client_area.top {
+        return fit_with_limit(area, width, height, limit);
+    }
+    let (cw, ch) = fit_with_limit(&client_area, width, height, limit);
+    (cw + chrome_w, ch + chrome_h)
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
@@ -271,6 +327,7 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     if title.is_null() {
         return;
     }
+    let chrome = window_chrome(style, ex_style);
     let (x, y, width, height) = if secondary_asked() {
         let Some(area) = secondary_work_area() else {
             tracing::error!(
@@ -278,7 +335,7 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
             );
             return;
         };
-        let (w, h) = fit_with_limit(&area, width, height, window_limit());
+        let (w, h) = fit_outer_for_client(&area, width, height, chrome, window_limit());
         if w <= 0 || h <= 0 || w > area.right - area.left || h > area.bottom - area.top {
             tracing::error!("title window has no usable size for secondary display");
             return;
@@ -290,7 +347,7 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
             h,
         )
     } else {
-        fit(std::ptr::null_mut(), x, y, width, height)
+        fit(std::ptr::null_mut(), ex_style, style, x, y, width, height)
     };
     let mut text = vec![0u16; 512];
     // SAFETY: a window this thread just created; the buffer holds 512
@@ -850,6 +907,25 @@ mod tests {
         assert_eq!(
             fit_with_limit(&area, 1600, 1200, Some((1920, 1080))),
             (1440, 1080)
+        );
+    }
+
+    #[test]
+    fn outer_window_fit_preserves_client_aspect_ratio_with_chrome() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1512,
+            bottom: 900,
+        };
+        let chrome = (8, 34);
+        let (ow, oh) = fit_outer_for_client(&area, 1920, 1080, chrome, None);
+        assert!(ow <= 1512 && oh <= 900);
+        // Client area (ow - 8, oh - 34) is exact 16:9 (1504x846).
+        assert_eq!((ow - chrome.0, oh - chrome.1), (1504, 846));
+        assert_eq!(
+            fit_outer_for_client(&area, wm::CW_USEDEFAULT, 0, chrome, None),
+            (wm::CW_USEDEFAULT, 0)
         );
     }
 

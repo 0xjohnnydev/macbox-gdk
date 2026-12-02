@@ -2043,6 +2043,94 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
     true
 }
 
+pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpscale) -> bool {
+    if list.is_null() || !crate::resource::is_resource(desc.color) || !crate::resource::is_resource(desc.output) {
+        return false;
+    }
+    let (Some(color), Some(target)) = (texture::texture(desc.color), texture::texture(desc.output)) else { return false };
+    if color.handle == target.handle
+        || desc.input_size.contains(&0)
+        || desc.output_size.contains(&0)
+        || desc.input_size[0] > color.width
+        || desc.input_size[1] > color.height
+        || desc.output_size[0] > target.width
+        || desc.output_size[1] > target.height
+        || color.kind != texture::kind::TWO
+        || target.kind != texture::kind::TWO
+        || target.usage & 2 == 0
+    {
+        return false;
+    }
+    let opt_tex = |p: This| (!p.is_null() && crate::resource::is_resource(p)).then(|| texture::texture(p)).flatten();
+    let depth = opt_tex(desc.depth);
+    let motion = opt_tex(desc.motion);
+    let exposure = opt_tex(desc.exposure);
+    let reactive = opt_tex(desc.reactive);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            input = ?desc.input_size,
+            output = ?desc.output_size,
+            max_render = ?desc.max_render,
+            color_fmt = color.format,
+            dst_fmt = target.format,
+            depth_fmt = depth.as_ref().map(|t| t.format),
+            motion_fmt = motion.as_ref().map(|t| t.format),
+            exposure_fmt = exposure.as_ref().map(|t| t.format),
+            reactive_fmt = reactive.as_ref().map(|t| t.format),
+            mv_scale = ?desc.mv_scale,
+            pre_exposure = desc.pre_exposure,
+            sharpness = desc.sharpness,
+            flags = format_args!("{:#x}", desc.flags),
+            "MetalFX upscaling first dispatch"
+        );
+    });
+    with(list, |r| {
+        r.flush_clears_for(desc.color);
+        if depth.is_some() { r.flush_clears_for(desc.depth); }
+        if motion.is_some() { r.flush_clears_for(desc.motion); }
+        if exposure.is_some() { r.flush_clears_for(desc.exposure); }
+        if reactive.is_some() { r.flush_clears_for(desc.reactive); }
+        r.flush_clears_for(desc.output);
+        r.end_pass();
+        r.fresh(&color);
+        if let Some(ref d) = depth {
+            r.fresh(d);
+            r.use_depth_twin(d, crate::metal::texture::DEPTH, false);
+        }
+        if let Some(ref m) = motion { r.fresh(m); }
+        if let Some(ref e) = exposure { r.fresh(e); }
+        if let Some(ref rx) = reactive { r.fresh(rx); }
+        r.current.stream.barrier();
+        r.current.stream.temporal_upscale(
+            color.handle,
+            depth.as_ref().map_or(0, |t| t.handle),
+            motion.as_ref().map_or(0, |t| t.handle),
+            exposure.as_ref().map_or(0, |t| t.handle),
+            reactive.as_ref().map_or(0, |t| t.handle),
+            target.handle,
+            desc.input_size,
+            desc.output_size,
+            desc.max_render,
+            desc.jitter,
+            desc.mv_scale,
+            desc.pre_exposure,
+            desc.sharpness,
+            desc.flags,
+        );
+        r.current.stream.barrier();
+        target.gpu_wrote();
+        r.current.keep.push(color);
+        if let Some(d) = depth { r.current.keep.push(d); }
+        if let Some(m) = motion { r.current.keep.push(m); }
+        if let Some(e) = exposure { r.current.keep.push(e); }
+        if let Some(rx) = reactive { r.current.keep.push(rx); }
+        r.current.keep.push(target);
+        r.note_texback(desc.output);
+    });
+    true
+}
+
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with(this, |r| {
         if held_back(r.pipeline as This) {

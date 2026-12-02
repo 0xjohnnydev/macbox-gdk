@@ -53,6 +53,7 @@ fi
 # Default to the native Metal backend and auto-wire its Unix/PE bridge + MSC.
 d MACBOX_GPU metal
 if [ "$MACBOX_GPU" = metal ]; then
+    export MACBOX_METAL_LOADING_GIF="${MACBOX_METAL_LOADING_GIF-$ROOT/tools/macos/assets/loading-panel.gif}"
     BRIDGE="$ROOT/target/metal"
     STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
     UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"

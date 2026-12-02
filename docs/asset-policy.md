@@ -16,7 +16,8 @@ In any form (files, string literals, comments, tests, fixtures, docs, or URLs):
 
 - Clean-room platform-level code implementing public/documented GDK, D3D12.X, RDNA2, DXIL, and Metal specifications.
 - Small interoperability constants (magic numbers, enum values, ABI structs) written clean-room.
-- The single explicitly exempted 77,982-byte BCPack format constant-table file (`crates/gdk-formats/src/bcpack-tables.bin`), checked by exact path and size in `xtask/src/policy.rs`.
+- The explicitly exempted 77,982-byte BCPack format constant-table file (`crates/gdk-formats/src/bcpack-tables.bin`), checked by exact path and size in `xtask/src/policy.rs`.
+- The approved loading animation at `tools/macos/assets/loading-panel.gif`, checked by exact path and content digest. Replacements require separate approval.
 - Synthetic test data, HLSL test shaders, and clean-room probe binaries (`tests/fixtures/hle-probe`) authored in this repository.
 
 ## Runtime data

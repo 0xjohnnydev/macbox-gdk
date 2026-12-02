@@ -740,7 +740,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const UAV_BARRIER: Barrier = Barrier {
     kind: 2,
     flags: 0,

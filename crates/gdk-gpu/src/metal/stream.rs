@@ -66,6 +66,8 @@ pub(crate) enum Kind {
     /// MetalFX temporal (or spatial) upscaling with depth, motion vectors,
     /// exposure, reactive mask, jitter, motion scale, and sharpening.
     TemporalUpscale = 28,
+    /// Hardware MSAA ResolveSubresource (color or depth, with non-RT fallback).
+    Resolve = 29,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -392,6 +394,34 @@ impl Stream {
                 pack_f32(pre_exposure, sharpness),
                 flags,
                 0,
+            ],
+        );
+    }
+
+    /// `ResolveSubresource`: resolves multisampled `src` (`src_level`, `src_slice`)
+    /// into single-sampled `dst` (`dst_level`, `dst_slice`). `format` is an optional
+    /// Metal pixel format override (`0` keeps `src`'s format).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve(
+        &mut self,
+        src: Handle,
+        src_level: u32,
+        src_slice: u32,
+        dst: Handle,
+        dst_level: u32,
+        dst_slice: u32,
+        format: u64,
+        depth: bool,
+    ) {
+        self.push(
+            Kind::Resolve,
+            &[
+                src,
+                u64::from(src_level) | (u64::from(src_slice) << 16),
+                dst,
+                u64::from(dst_level) | (u64::from(dst_slice) << 16),
+                format,
+                u64::from(depth),
             ],
         );
     }

@@ -135,14 +135,22 @@ impl Drop for MetalPipeline {
 
 /// Pipelines made: compute, vertex, mesh, geometry.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Pipelines refused: input layout, rectangle list, unsupported/converter, untranslated stage, mesh>32KiB.
+static REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// (compute, vertex, mesh, geometry) pipelines made so far.
 pub(crate) fn made() -> [u64; 4] {
     MADE.each_ref().map(|r| r.load(Ordering::Relaxed))
 }
 
-fn refuse(_why: usize, text: &str, shaders: &[Arc<Shader>]) -> Option<MetalPipeline> {
-    tracing::debug!(?shaders, "metal: pipeline refused: {text}");
+/// (input_layout, rect_list, unsupported_or_converter, untranslated, mesh_over_32k) pipelines refused so far.
+pub(crate) fn refused() -> [u64; 5] {
+    REFUSED.each_ref().map(|r| r.load(Ordering::Relaxed))
+}
+
+fn refuse(why: usize, text: &str, shaders: &[Arc<Shader>]) -> Option<MetalPipeline> {
+    REFUSED[why.min(REFUSED.len() - 1)].fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(why, ?shaders, "metal: pipeline refused: {text}");
     None
 }
 
@@ -312,7 +320,7 @@ impl MetalPipeline {
                 metal_bytes = o.metal_bytes(),
                 "metal: refusing mesh pipeline still over Metal's 32 KiB limit after linking"
             );
-            return refuse(2, "mesh outputs over 32 KiB", shaders);
+            return refuse(4, "mesh outputs over 32 KiB", shaders);
         }
         let host: Vec<(&gdk_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;

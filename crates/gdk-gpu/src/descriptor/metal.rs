@@ -1343,6 +1343,10 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Shader(resource, desc) | View::Unordered(resource, _, desc) => {
             let unordered = matches!(view, View::Unordered(..));
+            // A ray-tracing structure's view: shaders walk it by address.
+            if let Some(location) = super::host::structure_location(view) {
+                pages::name_holding(location, 1);
+            }
             match crate::resource::buffer_bytes(*resource as This) {
                 Some((at, len)) => buffer_view(at as u64, len, desc.as_ref(), unordered, meta),
                 None => match texture_entry(*resource as This, desc.as_ref(), unordered, meta) {

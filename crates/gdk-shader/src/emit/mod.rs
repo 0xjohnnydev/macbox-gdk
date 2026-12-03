@@ -203,8 +203,8 @@
 //!   for each other), so such a shader sets [`HostShader::view_marks`] and
 //!   the host makes that buffer [`VIEW_WRITES_BYTES`] long, zeroed. Locks
 //!   are free again when the shader ends. The lanes of a wave take turns,
-//!   one lane a turn. With [`Options::atomic_lock_rounds`] (added
-//!) every lane first tries its lock once in each of
+//!   one lane a turn. With [`Options::atomic_lock_rounds`] every lane first
+//!   tries its lock once in each of
 //!   [`ATOMIC_LOCK_ROUNDS`] rounds, the lanes that take it finishing in
 //!   that round together, and only the lanes still not done take turns,
 //!   in a branch a wave whose lanes all finished skips. On D3DMetal (M5 Pro)
@@ -1719,6 +1719,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1734,6 +1735,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
 
@@ -2419,6 +2421,7 @@ mod tests {
     /// [`triangle_mesh`] exporting one 16-bit `TEXCOORD` of four channels,
     /// one per dword's low half: the corner's x and y bits (0 or 1, 0 or 2)
     /// converted to f16 there, then f16 0.5 and 4.0.
+    #[cfg(windows)]
     fn half_output_mesh() -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
@@ -2621,10 +2624,10 @@ mod tests {
             TRIANGLE | EDGE_FLAGS,
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
-            let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let _ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
-                v.validate(&mut ms.dxil.clone())
+                v.validate(&mut _ms.dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
@@ -4178,7 +4181,7 @@ mod tests {
             // (The pixel shader also has inputs without a register.)
             els.iter().filter(|e| e.kind != 3 && e.row.is_some()).map(|e| (e.name.clone(), e.kind, e.row, e.cols)).collect()
         };
-        let (hard_ms, hard_ps) = linked(false);
+        let (hard_ms, _hard_ps) = linked(false);
         let (soft_ms, soft_ps) = linked(true);
         // Levels 7 and 8: the three distances the program writes as the
         // constant 1.0 never clip, and only the first is declared.
@@ -4263,7 +4266,7 @@ mod tests {
                     )
                     .unwrap_or_else(|e| panic!("{label}: draw: {e}"))
                 };
-                let hard = picture(&hard_ms, &hard_ps);
+                let hard = picture(&hard_ms, &_hard_ps);
                 let soft = picture(&soft_ms, &soft_ps);
                 assert_eq!(picture(&trim_ms, &trim_ps), hard, "{label}: one distance declared");
                 let drawn = |t: &[[f32; 4]]| -> Vec<bool> { t.iter().map(|p| *p == [1.0, 0.5, 0.5, 1.0]).collect() };
@@ -4276,4 +4279,3 @@ mod tests {
         }
     }
 }
-

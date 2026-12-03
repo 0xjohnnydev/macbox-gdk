@@ -149,7 +149,7 @@ pub(crate) struct World<'a, S> {
     /// to completion. With `ahead`, it is also given what runs next if the
     /// waits come to hold: the queue's piece so far, the segment, and the
     /// segments right behind it that wait for nothing (else nothing).
-    pub(crate) owed: &'a mut dyn FnMut(&[ValueWait], &[&S]) -> bool,
+    pub(crate) owed: FinishOwed<'a, S>,
     /// Whether `owed` wants to know what runs next.
     pub(crate) ahead: bool,
     /// mac (`MACBOX_LANDER=2`, `crate::host::relay::met_ahead`): whether a
@@ -161,18 +161,19 @@ pub(crate) struct World<'a, S> {
     pub(crate) joining: Option<Joining<'a, S>>,
 }
 
+type FinishOwed<'a, S> = &'a mut dyn FnMut(&[ValueWait], &[&S]) -> bool;
+
 /// mac: what the pump needs to join ready segments of several queues into
 /// one host submission ([`joined`]).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Joining<'a, S> {
     /// What a segment's bottom-of-pipe writes leave where a wait reads, by
     /// the last of them that reaches its bytes: `None` if none does,
     /// `Some(Some(holds))` if that one stores all of them as a known value,
     /// else `Some(None)` (a timestamp, or part of the bytes).
-    pub(crate) leaves: &'a dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
+    pub(crate) leaves: SegmentLeaves<'a, S>,
     /// Optional lookahead into writes already submitted ahead on the same FIFO
     /// GPU queue (consulted when `leaves` returns `None`, before CPU memory).
-    pub(crate) pending_leaves: Option<&'a dyn Fn(&ValueWait) -> Option<Option<bool>>>,
+    pub(crate) pending_leaves: Option<PendingLeaves<'a>>,
     /// Whether a segment may join a piece (not empty) that holds segments of
     /// another queue, or that it joins through the piece's writes or
     /// Signals: the order of what the submission does on the CPU, and a cap.
@@ -182,6 +183,9 @@ pub(crate) struct Joining<'a, S> {
     /// writes or Signals), the bottom-of-pipe writes included.
     pub(crate) run: &'a mut dyn FnMut(Option<usize>, Vec<(S, bool)>),
 }
+
+type SegmentLeaves<'a, S> = &'a dyn Fn(&S, &ValueWait) -> Option<Option<bool>>;
+type PendingLeaves<'a> = &'a dyn Fn(&ValueWait) -> Option<Option<bool>>;
 
 /// [`Joining::can_join`]: the piece so far, the segment.
 pub(crate) type CanJoin<'a, S> = &'a dyn Fn(&[(S, bool)], &S) -> bool;

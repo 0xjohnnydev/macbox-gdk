@@ -181,14 +181,17 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
 
 /// Waits recorded after commands: the title list goes on in a new host
 /// list, which runs once the wait holds.
+#[cfg(windows)]
 static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lists reset or released while a queue still held some of their host
 /// lists: D3D12 lets a list be reset as soon as it is submitted (a console
 /// title does, 0-21 times a world frame).
+#[cfg(windows)]
 static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cuts and early resets since the last call (the frame line).
+#[cfg(windows)]
 pub(crate) fn take_cuts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (CUTS.swap(0, Relaxed), EARLY_RESETS.swap(0, Relaxed))
@@ -196,27 +199,33 @@ pub(crate) fn take_cuts() -> (u64, u64) {
 
 /// Title lists cut at a copy that changes what their earlier commands read
 /// (`MACBOX_COPY_ORDER=split`, [`copy_into`]).
+#[cfg(windows)]
 static COPY_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Those cuts since the last call (the frame line).
+#[cfg(windows)]
 pub(crate) fn take_copy_cuts() -> u64 {
     COPY_CUTS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Cuts for hoisted clamps since the last call (the frame line).
+#[cfg(windows)]
 pub(crate) fn take_hoists() -> u64 {
     HOISTS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Runs of indirect draws whose clamps went to the host list before
 /// ([`hoist`]): each cut the title list once more.
+#[cfg(windows)]
 static HOISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of those cuts since the last call, the ones made at an indirect
 /// dispatch (the frame line).
+#[cfg(windows)]
 pub(crate) fn take_dispatch_hoists() -> u64 {
     DISPATCH_HOISTS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
+#[cfg(windows)]
 static DISPATCH_HOISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Before an indirect draw (`crate::indirect::hoisting_at`): unless the clamps
@@ -334,35 +343,39 @@ fn copy_into<'a>(this: This, dst: *const u8, len: u64) -> Option<&'a crate::host
 /// title list records into (the queue runs each once its waits hold,
 /// `crate::hold`); bottom-of-pipe writes recorded before it land when the
 /// part before it has run.
+#[cfg(windows)]
 extern "system" fn wait32(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
     wait(this, crate::hold::ValueWait { address, bytes: 4, comparison, reference: u64::from(reference), mask: u64::from(mask) });
 }
+#[cfg(windows)]
 pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: u64, _flags: u32) {
     wait(this, crate::hold::ValueWait { address, bytes: 8, comparison, reference, mask: u64::MAX });
 }
 
+#[cfg(not(windows))]
+extern "system" fn wait32(_: This, _: u64, _: u32, _: u32, _: u32, _: u32) {}
+
+#[cfg(not(windows))]
+pub(crate) extern "system" fn wait64(_: This, _: u64, _: u32, _: u64, _: u32) {}
+
+#[cfg(windows)]
 fn wait(this: This, wait: crate::hold::ValueWait) {
-    #[cfg(windows)]
-    {
-        let Some(current) = host_list(this) else { return };
-        // Clamps hoisted from here on would run before the wait holds.
-        end_hoist(this);
-        if !current.is_empty() {
-            let Some(next) = next_segment(this) else { return };
-            CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            current.close();
-            // SAFETY: the title passes one of our lists.
-            let list = unsafe { &*this.cast::<List>() };
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).cut(next);
-            next.defer_wait(wait);
-            return;
-        }
-        // (What follows a wait has a budget of its own, as in a new list.)
-        current.own_budget();
-        current.defer_wait(wait);
+    let Some(current) = host_list(this) else { return };
+    // Clamps hoisted from here on would run before the wait holds.
+    end_hoist(this);
+    if !current.is_empty() {
+        let Some(next) = next_segment(this) else { return };
+        CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        current.close();
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).cut(next);
+        next.defer_wait(wait);
+        return;
     }
-    #[cfg(not(windows))]
-    let _ = (this, wait);
+    // (What follows a wait has a budget of its own, as in a new list.)
+    current.own_budget();
+    current.defer_wait(wait);
 }
 
 /// Moves a title list's recording on to its next host list (made, or one
@@ -617,12 +630,16 @@ extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
+#[cfg(windows)]
 extern "system" fn close(this: This) -> HRESULT {
-    #[cfg(windows)]
     if let Some(host) = host_list(this) {
         end_hoist(this);
         host.close();
     }
+    S_OK
+}
+#[cfg(not(windows))]
+extern "system" fn close(_: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -723,6 +740,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
+#[cfg(any(windows, test))]
 const UAV_BARRIER: Barrier = Barrier {
     kind: 2,
     flags: 0,
@@ -754,8 +772,8 @@ fn read_only_transition(b: &Barrier) -> bool {
 }
 
 /// Returns the console's barrier "actions" (none).
+#[cfg(windows)]
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -811,6 +829,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             list.sync_widened();
         }
     }
+    0
+}
+
+#[cfg(not(windows))]
+extern "system" fn barrier(_: This, _: u32, _: *const Barrier) -> u32 {
     0
 }
 
@@ -1023,7 +1046,7 @@ extern "system" fn copy_texture_region(
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 impl CopyLocation {
     /// A placed footprint in `resource` (tests).
     pub(crate) fn placed(resource: This, footprint: crate::resource::PlacedFootprint) -> Self {
@@ -1996,34 +2019,7 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
-    #[cfg(windows)]
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
-        const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE {
-            DISPATCH
-        } else {
-            *kind
-        };
-        if kind != DISPATCH {
-            count_masked(this);
-        }
-        hoist(this, kind);
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-        });
-    } else {
-        #[cfg(all(windows, feature = "diagnostics"))]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
-    }
-    if ran {
+    if run_indirect(this, (stride, args, max), address, count, counter) {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2042,7 +2038,49 @@ extern "system" fn execute_indirect(
     }
 }
 
+#[cfg(windows)]
+fn run_indirect(
+    this: This,
+    (stride, args, max): (u32, &[[u32; 4]], u32),
+    address: Option<u64>,
+    count: This,
+    counter: Option<u64>,
+) -> bool {
+    if let ([[kind, ..]], Some(address)) = (args, address)
+        && (count.is_null() || counter.is_some())
+    {
+        const DISPATCH: u32 = 2;
+        const DISPATCH_SINGLE: u32 = 105;
+        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if kind != DISPATCH {
+            count_masked(this);
+        }
+        hoist(this, kind);
+        let mut ran = false;
+        with_state(this, |list, s| {
+            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+        });
+        ran
+    } else {
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_why(format!(
+            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+            address.is_some(),
+            count.is_null() || counter.is_some()
+        ));
+        false
+    }
+}
+
+// Validate and compute the addresses in the caller even without a host
+// backend, before falling through to the dropped-execution report.
+#[cfg(not(windows))]
+fn run_indirect(_: This, _: (u32, &[[u32; 4]], u32), _: Option<u64>, _: This, _: Option<u64>) -> bool {
+    false
+}
+
 /// Indirect executions dropped since the last call.
+#[cfg(windows)]
 pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
@@ -3046,6 +3084,21 @@ void main(uint3 g : SV_GroupID) {
         }
     }
 
+    // Forward the real argument registers unchanged. A normal, typed call
+    // supplies the ABI's stack frame (including Win64 shadow space); this
+    // leaf thunk doesn't adjust the stack or need an unwind prologue.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    unsafe extern "system" fn upload_with_dirty_halves(_: This, _: u64, _: u64) -> *mut u8 {
+        std::arch::naked_asm!("jmp {}", sym allocate_upload);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(naked)]
+    unsafe extern "system" fn upload_with_dirty_halves(_: This, _: u64, _: u64) -> *mut u8 {
+        std::arch::naked_asm!("b {}", sym allocate_upload);
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -3086,15 +3139,18 @@ void main(uint3 g : SV_GroupID) {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
-        // A caller passing 32-bit arguments leaves the registers' high
-        // halves as they were: they are not part of the size or alignment.
-        // SAFETY: on x64 a u32 argument takes the whole register, so this is
-        // how a caller with stale high halves reaches the function.
-        let narrow: extern "system" fn(This, u32, u32) -> *mut u8 = allocate_upload;
-        let dirty: extern "system" fn(This, u64, u64) -> *mut u8 =
-            unsafe { std::mem::transmute(narrow) };
-        let q = dirty(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100);
-        assert!(!q.is_null() && (q as usize).is_multiple_of(0x100));
+        // A caller passing 32-bit arguments may leave stale high halves.
+        // The tail thunk preserves the full input registers without calling
+        // through a Rust function pointer with a different signature.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            // SAFETY: `list` is live. The low 32 bits carry size 64 and
+            // alignment 256 in the allocator's normal argument registers.
+            let q = unsafe {
+                upload_with_dirty_halves(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100)
+            };
+            assert!(!q.is_null() && (q as usize).is_multiple_of(0x100));
+        }
         assert_eq!(reset(list, allocator, null), S_OK);
         assert!(
             // SAFETY: the list is ours.

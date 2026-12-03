@@ -17,6 +17,7 @@
 //! store piece is checked against the image's bytes before it is patched.
 
 /// A store piece decoded: VEX fields and its memory operand.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy)]
 struct Wide {
     rxb: u8, // inverted R, X, B bits as in the VEX prefix (bits 2..0)
@@ -30,6 +31,7 @@ struct Wide {
     disp: i32,
 }
 
+#[cfg(any(windows, test))]
 fn decode(b: &[u8]) -> Option<Wide> {
     let (rxb, map, w, vvvv, l, pp, rest) = match *b.first()? {
         0xc5 => {
@@ -103,6 +105,7 @@ fn decode(b: &[u8]) -> Option<Wide> {
 /// The memory operand of `s` with `extra` added to its displacement, always
 /// with a 32-bit displacement. `rip`: the original instruction's end, for a
 /// RIP-relative operand; `end`: where the new instruction will end.
+#[cfg(any(windows, test))]
 fn memory(
     c: &mut Vec<u8>,
     s: &Wide,
@@ -132,6 +135,7 @@ fn memory(
 }
 
 /// The two 128-bit stores for `s`, appended to `c` (whose first byte will lie at `base_at`).
+#[cfg(any(windows, test))]
 fn split(c: &mut Vec<u8>, s: &Wide, rip: u64, base_at: u64) -> Option<()> {
     // Low half: the same store at 128 bits.
     c.extend_from_slice(&[
@@ -149,6 +153,7 @@ fn split(c: &mut Vec<u8>, s: &Wide, rip: u64, base_at: u64) -> Option<()> {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(windows, test))]
 enum Piece {
     Store(usize),
     Copy(usize),
@@ -161,8 +166,10 @@ enum Piece {
 
 /// Where a 4-byte site jumps first: padding slots (RVAs) jumped through
 /// with 2-byte jumps, the last of 5 bytes holding the jump to the trampoline.
+#[cfg(any(windows, test))]
 type Route = Vec<u32>;
 
+#[cfg(any(windows, test))]
 fn parse(line: &str) -> Option<(u32, usize, Vec<Piece>, Route)> {
     let mut f = line.split_whitespace();
     let rva = u32::from_str_radix(f.next()?, 16).ok()?;
@@ -204,8 +211,10 @@ fn parse(line: &str) -> Option<(u32, usize, Vec<Piece>, Route)> {
 
 /// What `tls.rs` writes over a 9-byte `mov r64, gs:[0x58]`: `call rel32`
 /// then a 4-byte NOP.
-const TLS_CALL_LEN: usize = 9;
+#[cfg(any(windows, test))]
 const TLS_CALL_FILL: [u8; 4] = [0x0f, 0x1f, 0x40, 0x00];
+#[cfg(any(windows, test))]
+const TLS_CALL_LEN: usize = 9;
 
 /// Where one image's trampolines lie, so that a fault or a return address
 /// in one can be named by the site it stands for.
@@ -256,6 +265,7 @@ pub fn find(address: u64) -> Option<InPool> {
 }
 
 /// The trampoline for one site, its first byte at `at`; `code` the image's bytes at the site.
+#[cfg(any(windows, test))]
 fn trampoline(
     base: u64,
     rva: u32,

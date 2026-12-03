@@ -112,7 +112,12 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run.
-extern "system" fn execute(this: This, count: u32, lists: *const This) {
+extern "system" fn execute(
+    #[cfg(windows)] this: This,
+    #[cfg(not(windows))] _: This,
+    count: u32,
+    lists: *const This,
+) {
     if lists.is_null() {
         return;
     }
@@ -149,11 +154,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 /// CPU fence call, PresentX, or our timer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Why {
+    #[cfg(windows)]
     Submission,
+    #[cfg(windows)]
     Signal,
+    #[cfg(windows)]
     Wait,
     Fence,
     Present,
+    #[cfg(windows)]
     Timer,
 }
 

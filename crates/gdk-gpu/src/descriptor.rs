@@ -96,6 +96,7 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 
 impl Heap {
     /// Whether this is a sampler heap.
+    #[cfg(windows)]
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
     }
@@ -174,6 +175,7 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[cfg(windows)]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
         let at = handle.checked_sub(self.start)?;
@@ -1371,14 +1373,16 @@ fn record_entry(handle: u64, view: View) {
 }
 
 /// Bumped whenever [`forget`] invalidates a recorded view while holding `VIEWS`.
+#[cfg(any(windows, test))]
 static VIEWS_FORGOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn views_forgot() -> u64 {
     VIEWS_FORGOT.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The title released `resource`: the views naming it go stale.
+#[cfg(any(windows, test))]
 pub(crate) fn forget(resource: usize) {
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
@@ -1543,6 +1547,7 @@ fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
 
 /// For each record (tag, index, generation): whether it names a view that
 /// is current, as [`view_at`] would find it (one lock for them all).
+#[cfg(any(windows, test))]
 fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
     out.clear();
     let views = views_read();
@@ -1571,7 +1576,7 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
 
 /// The view recorded at `handle` and the `(generation << 32) | index` key that
 /// identifies that specific record (`host::HostHeap::publish`).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn view_and_key(handle: u64) -> Option<(ViewPin, u64)> {
     if handle == 0 {
         return None;
@@ -1738,15 +1743,18 @@ pub(crate) extern "system" fn copy(
 }
 
 /// The view recorded at `handle`, if one is.
+#[cfg(windows)]
 pub(crate) fn rtv_record(handle: u64) -> Option<RtvRecord> {
     tagged_record(handle, RTV_TAG)
 }
 
 /// The depth view recorded at `handle`, if one is.
+#[cfg(windows)]
 pub(crate) fn dsv_record(handle: u64) -> Option<RtvRecord> {
     tagged_record(handle, DSV_TAG)
 }
 
+#[cfg(windows)]
 fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     if handle == 0 {
         return None;

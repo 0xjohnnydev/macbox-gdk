@@ -100,7 +100,7 @@ impl Ranges {
 /// before it is not seen here: the list is cut there when it is recorded
 /// (`crate::list`), and the second part says so (`after_copy`).
 pub(crate) fn copy_order_splits<'a>(
-    lists: impl IntoIterator<Item = (&'a Ranges, &'a [(usize, usize)], bool)>,
+    lists: impl IntoIterator<Item = CopyOrderInput<'a>>,
 ) -> Vec<usize> {
     let mut splits = Vec::new();
     // The reads of the lists of the submission being gathered.
@@ -119,6 +119,8 @@ pub(crate) fn copy_order_splits<'a>(
     }
     splits
 }
+
+type CopyOrderInput<'a> = (&'a Ranges, &'a [(usize, usize)], bool);
 
 /// How many of a submission's largest refresh ranges are logged.
 #[cfg(any(feature = "diagnostics", test))]
@@ -290,7 +292,7 @@ mod tests {
             set
         };
         let (x, other, none) = (reads(&[(0x1fe0, 0x2000)]), reads(&[(0x9000, 0x9040)]), reads(&[]));
-        let splits = |lists: &[(&Ranges, &[(usize, usize)], bool)]| copy_order_splits(lists.iter().copied());
+        let splits = |lists: &[super::CopyOrderInput<'_>]| copy_order_splits(lists.iter().copied());
         // Nothing to split: no copies, a copy elsewhere, a copy before any
         // read, a copy into what only a later list reads.
         assert!(splits(&[]).is_empty());

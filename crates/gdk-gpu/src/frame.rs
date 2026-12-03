@@ -109,7 +109,7 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 pub(crate) fn advance_for_test() {
     FRAME.fetch_add(1, Ordering::Relaxed);
 }

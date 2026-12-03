@@ -1330,3 +1330,183 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
         m.release(h);
     }
 }
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn f16_host_packed_fma_matches_software_within_ulp_bound() {
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "f16_host_packed_fma_matches_software_within_ulp_bound";
+    let Some(m) = bridge(name) else { return };
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let frac = bits & 0x7f_ffff;
+        if exp == 0xff {
+            return sign | 0x7c00 | u16::from(frac != 0);
+        }
+        let unbiased = exp - 127 + 15;
+        if unbiased >= 31 {
+            return sign | 0x7c00;
+        }
+        if unbiased <= 0 {
+            if unbiased < -10 {
+                return sign;
+            }
+            let mant = (frac | 0x80_0000) >> (1 - unbiased);
+            return sign | ((mant + 0x1000) >> 13) as u16;
+        }
+        sign | ((unbiased as u16) << 10) | ((frac + 0x1000) >> 13) as u16
+    }
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_lshl_b32 = |sdst: u8, src0: u32, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | src0;
+    let vop1 = |op: u32, vdst: u8, src0: u32| 0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let vop3p = |op: u16, vdst: u8, src: [u16; 3]| -> [u32; 2] {
+        [
+            0xCC00_0000 | (op as u32) << 16 | (1 << 14) | u32::from(vdst),
+            (3 << 27)
+                | ((u32::from(src[2]) & 0x1FF) << 18)
+                | ((u32::from(src[1]) & 0x1FF) << 9)
+                | (u32::from(src[0]) & 0x1FF),
+        ]
+    };
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // 32x chained v_pk_fma_f16(acc, 0.5, orig_x) -> converges to distinct 2*x per input
+    // (avoiding collapse to a single constant while bounding per-step ULP error).
+    let mut fp16_words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x4(8, 4, 0)[0],
+        s_load_x4(8, 4, 0)[1],
+        s_load_x4(12, 4, 32)[0],
+        s_load_x4(12, 4, 32)[1],
+        s_lshl_b32(20, 7, 128 + 5),
+        vop2(0x25, 1, 0, 20),
+        vop2(0x1A, 2, 1, 130),
+        mubuf(0x0c, 2, 3, 8)[0],
+        mubuf(0x0c, 2, 3, 8)[1],
+        vop1(0x001, 4, 255),
+        0x3800_3800u32,         // v4 = (0.5, 0.5)
+        vop1(0x001, 5, 256 + 3), // v5 = orig_x (packed f16 pair)
+    ];
+    for _ in 0..32 {
+        fp16_words.extend(vop3p(0x0E, 3, [256 + 3, 256 + 4, 256 + 5]));
+    }
+    fp16_words.extend(mubuf(0x1c, 2, 3, 12));
+    fp16_words.push(0xBF81_0000);
+
+    let fp16_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
+        code: fp16_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let f_ir = gdk_shader::ir::build(&fp16_native.code, false, 16).expect("fp16 ir");
+    let f_st = gdk_shader::structure::structure(&f_ir).expect("fp16 st");
+    let f_res = gdk_shader::resource::track(&f_ir, &fp16_native.layout, HwStage::Cs, Some(&f_st)).expect("fp16 res");
+    let f_io = gdk_shader::io::raise(&f_ir, &fp16_native).expect("fp16 io");
+
+    let build_dxil_fp16 = |f16_host: bool| -> Option<(ComputePipeline, usize)> {
+        let opts = Options {
+            host_wave32: true,
+            narrow_waves: true,
+            f16_host,
+            ..Default::default()
+        };
+        let sh = emit::emit_with(&container_in, &fp16_native, &f_ir, &f_st, &f_io, &f_res, opts).expect("emit fp16");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("fp16 DXIL pipeline failed (f16_host={f16_host}): {e}"),
+        };
+        Some((pipe, sh.dxil.len()))
+    };
+    let Some((p_soft, soft_bytes)) = build_dxil_fp16(false) else { return };
+    let Some((p_host, host_bytes)) = build_dxil_fp16(true) else { return };
+
+    const PAIRS: usize = 65_536;
+    const PBYTES: usize = PAIRS * 4;
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let fp_in = m.new_buffer(PBYTES).expect("fp_in");
+    let fp_soft = m.new_buffer(PBYTES).expect("fp_soft");
+    let fp_host = m.new_buffer(PBYTES).expect("fp_host");
+    // SAFETY: newly allocated shared buffer.
+    let in_u16 = unsafe { std::slice::from_raw_parts_mut(fp_in.cpu as *mut u16, PAIRS * 2) };
+    for (i, slot) in in_u16.iter_mut().enumerate() {
+        *slot = f32_to_f16_bits(((i % 1024) as f32) * 0.005 - 2.0);
+    }
+
+    let ud_zeros = [0u8; 64];
+    let run_fp16 = |pipe: ComputePipeline, out_gpu: u64| {
+        // SAFETY: `heap` holds well over 2 Entries.
+        unsafe {
+            let e = heap.at.cast::<Entry>();
+            e.add(0).write(Entry { gpu: fp_in.gpu, view: 0, metadata: PBYTES as u64 });
+            e.add(1).write(Entry { gpu: out_gpu, view: 0, metadata: PBYTES as u64 });
+        }
+        let mut bs = Stream::default();
+        bs.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &ud_zeros, [(PAIRS / 32) as u32, 1, 1]);
+        bs.barrier();
+        let ser = m.submit(&mut bs).expect("submit fp16");
+        assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
+    };
+    run_fp16(p_soft, fp_soft.gpu);
+    run_fp16(p_host, fp_host.gpu);
+
+    // SAFETY: GPU finished both runs.
+    let s_u16 = unsafe { std::slice::from_raw_parts(fp_soft.cpu as *const u16, PAIRS * 2) };
+    let h_u16 = unsafe { std::slice::from_raw_parts(fp_host.cpu as *const u16, PAIRS * 2) };
+    let distinct: std::collections::HashSet<u16> = h_u16[..1024].iter().copied().collect();
+    assert!(distinct.len() > 256, "expected varied FP16 outputs, got only {} distinct values", distinct.len());
+    let max_ulp_host = s_u16.iter().zip(h_u16.iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    println!("packed FP16 (32x v_pk_fma_f16): soft={soft_bytes}B host={host_bytes}B distinct={} max_ulp={max_ulp_host}", distinct.len());
+    assert!(max_ulp_host <= 2, "f16_host ULP delta too high: {max_ulp_host}");
+    assert!(host_bytes < soft_bytes, "host FP16 DXIL ({host_bytes}B) should be smaller than soft ({soft_bytes}B)");
+
+    for h in [p_soft.handle, p_host.handle, fp_in.handle, fp_soft.handle, fp_host.handle, wh.handle] {
+        m.release(h);
+    }
+}

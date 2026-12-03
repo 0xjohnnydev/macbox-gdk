@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -337,6 +337,32 @@ static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
+// Current Metal device allocation size (bytes), updated on residency/frame events.
+static _Atomic u64 *allocated_word;
+
+static inline void sync_allocated_word(void)
+{
+    if (allocated_word && device) {
+        atomic_store_explicit(allocated_word, (u64)device.currentAllocatedSize, memory_order_relaxed);
+    }
+}
+
+static MTLCompileOptions *fast_compile_options(void)
+{
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+#if defined(__MAC_15_0)
+    if ([opts respondsToSelector:@selector(setMathMode:)]) {
+        opts.mathMode = MTLMathModeFast;
+    } else
+#endif
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+    }
+    return opts;
+}
 
 static u64 now_ns(void)
 {
@@ -676,6 +702,7 @@ static void say_memory(const char *when)
             " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
+    sync_allocated_word();
 }
 
 static void make_resident(id<MTLAllocation> allocation)
@@ -690,7 +717,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, allocated, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -726,6 +753,8 @@ static NTSTATUS init(void *p)
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
+        allocated_word = (_Atomic u64 *)(uintptr_t)a->allocated;
+        sync_allocated_word();
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -788,8 +817,12 @@ static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
-        if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
+        if (layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
+        const char *vsync = getenv("MACBOX_METAL_VSYNC");
+        if (vsync && [layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
+            layer.displaySyncEnabled = (strcmp(vsync, "0") != 0) ? YES : NO;
+        }
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
@@ -1118,7 +1151,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:fast_compile_options() error:&e];
     if (!library) {
         fprintf(stderr, "macbox_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -1247,7 +1280,7 @@ static id<MTLComputePipelineState> mfx_depth_r32f_pipeline(void)
         @"    dst.write(float4(src.read(gid), 0.0f, 0.0f, 1.0f), gid);\n"
         @"}\n";
     NSError *err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:fast_compile_options() error:&err];
     id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"depth_to_r32f"] : nil;
     fg_depth_pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
     if (!fg_depth_pso) {
@@ -1749,6 +1782,7 @@ static NTSTATUS present(void *p)
             }
         }
         os_unfair_lock_unlock(&residency_lock);
+        sync_allocated_word();
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -1841,6 +1875,7 @@ static NTSTATUS wrap(void *p)
         make_resident(b);
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
+        sync_allocated_word();
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->ok = 1;
@@ -1883,6 +1918,7 @@ static NTSTATUS release_handle(void *p)
             os_unfair_lock_unlock(&residency_lock);
         }
         object = nil;
+        sync_allocated_word();
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
             if ((atomic_fetch_add(&heap_releases, 1) & 63) == 63)
@@ -2802,7 +2838,7 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SYNC_DEPTH_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SYNC_DEPTH_SOURCE] options:fast_compile_options() error:&e];
         static NSString *names[4] = {@"u16_to_f32_buf", @"depth_to_u16", @"depth_to_u32", @"u8_copy"};
         for (int i = 0; i < 4; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
@@ -3090,7 +3126,7 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:fast_compile_options() error:&e];
         static NSString *names[11] = {
             @"clear_buf_u32",
             @"clear_tex2d_f", @"clear_tex2d_u", @"clear_tex2d_i",
@@ -3223,7 +3259,7 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:EXPAND_RECTS_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:EXPAND_RECTS_SOURCE] options:fast_compile_options() error:&e];
         static NSString *names[2] = {@"expand_rects_indirect", @"rewrite_rect_indirect"};
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
@@ -3240,7 +3276,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:fast_compile_options() error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "macbox_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -3642,7 +3678,7 @@ static NTSTATUS submit(void *p)
                                 si += sl;
                             }
                             if (compute_dirty) {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 compute_dirty = 0;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);

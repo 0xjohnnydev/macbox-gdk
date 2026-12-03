@@ -53,6 +53,12 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+/// Large committed title regions (`> EAGER_COMMIT_MAX`) tracked for on-demand
+/// chunked wrapping (`wrap_committed_for`) so CPU-only virtual pools do not
+/// wire gigabytes into `MTLResidencySet`.
+static COMMITTED: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+const EAGER_COMMIT_MAX: usize = 4 << 20;
+const LAZY_COMMIT_CHUNK: usize = 16 << 20;
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -219,9 +225,18 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// write-watch page protections split an `XMemVirtualAlloc` region into 64 KiB
 /// fragments.
 pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let (&start, w) = map.range(..=at).next_back()?;
-    let end = start.saturating_add(w.len);
+    {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((&start, w)) = map.range(..=at).next_back() {
+            let end = start.saturating_add(w.len);
+            if at < end {
+                return Some(end);
+            }
+        }
+    }
+    let committed = COMMITTED.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, &len) = committed.range(..=at).next_back()?;
+    let end = start.saturating_add(len);
     (at < end).then_some(end)
 }
 
@@ -298,7 +313,16 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         }
     };
     let va_u = va as usize;
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    if find(&map, va_u).is_none() {
+        drop(map);
+        if !wrap_committed_for(va_u, hi_limit.saturating_sub(va_u).min(LAZY_COMMIT_CHUNK)) {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            note_miss();
+            return None;
+        }
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    }
     let (&first, w) = match map.range(..=va_u).next_back() {
         Some((s, w)) if va_u - *s < w.len => (s, w),
         _ => {
@@ -307,7 +331,21 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             return None;
         }
     };
-    let first_end = first + w.len;
+    let mut first_end = first + w.len;
+    if w.owned && first_end < hi_limit && !map.contains_key(&first_end) {
+        drop(map);
+        let _ = wrap_committed_for(first_end, hi_limit.saturating_sub(first_end));
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    }
+    let (&first, w) = match map.range(..=va_u).next_back() {
+        Some((s, w)) if va_u - *s < w.len => (s, w),
+        _ => {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            note_miss();
+            return None;
+        }
+    };
+    first_end = first + w.len;
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
     // wrap follows it. Use its existing wrap + page-table pair directly.
     let (found, short_root_end) = if first_end >= hi_limit || !map.contains_key(&first_end) {
@@ -371,9 +409,14 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
 /// views in the same chunk share one span. When the required run crosses
 /// physical-heap sections (`!same_section` on `!owned` slices), coalesces
 /// across an aligned 8 MiB chunk so adjacent buffers share one `MTLBuffer`.
+fn small_ws_coalesce(default: usize) -> usize {
+    let ws = super::working_set();
+    if ws > 0 && ws < (18 << 30) { default.min(4 << 20) } else { default }
+}
+
 /// Under `WRAPS`' read lock (`map`).
 fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
-    const ROOT_COALESCE: usize = 8 << 20;
+    let root_coalesce = small_ws_coalesce(2 << 20);
     let place_of = |start: usize, w: &Wrap| {
         touch_used(w);
         let offset = va - start;
@@ -454,11 +497,12 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     let orig_start = run_start;
     let orig_end = cur;
     // If we already must make an owned `MTLBuffer` wrap across physical-page
-    // slices, coalesce across the aligned 8 MiB chunk (stopping at gaps or
-    // non-slice wraps) so adjacent buffers share one residency allocation.
-    if !same_section && all_slices && cur.saturating_sub(run_start) < ROOT_COALESCE {
-        let chunk_lo = run_start & !(ROOT_COALESCE - 1);
-        let chunk_hi = chunk_lo.saturating_add(ROOT_COALESCE).max(cur);
+    // slices, coalesce across an aligned chunk so nearby small buffers share one
+    // residency allocation (capped at 512 KiB on small working sets to avoid
+    // pinning unrelated neighbor pages).
+    if !same_section && all_slices && cur.saturating_sub(run_start) < root_coalesce {
+        let chunk_lo = run_start & !(root_coalesce - 1);
+        let chunk_hi = chunk_lo.saturating_add(root_coalesce).max(cur);
         while run_start > chunk_lo {
             let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
             if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
@@ -615,9 +659,28 @@ fn select_evictable_spans(
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
 /// without ever invalidating active descriptor slots.
 fn evict_cold_spans(frame: u64) {
-    const OWNED_BYTES_LIMIT: u64 = 64 << 20;
-    const OWNED_COUNT_LIMIT: usize = 32;
-    const MAX_EVICT: usize = 256;
+    let ws = super::working_set();
+    let dev = super::device_allocated();
+    let small_ws = ws > 0 && ws < (18 << 30);
+    let pressured = small_ws && dev > ws * 70 / 100;
+    let hard = small_ws && dev > ws * 78 / 100;
+    let critical = small_ws && dev > ws * 84 / 100;
+    let owned_bytes_limit: u64 = if hard { 8 << 20 } else if pressured { 24 << 20 } else { 64 << 20 };
+    let owned_count_limit: usize = if hard { 4 } else if pressured { 12 } else { 32 };
+    let max_evict: usize = if hard { 1024 } else if pressured { 512 } else { 256 };
+    let floor_age = |owned: bool| -> u64 {
+        if critical {
+            3
+        } else if hard {
+            7
+        } else if pressured {
+            16
+        } else if owned {
+            24
+        } else {
+            30
+        }
+    };
     let candidates = {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         if spans.is_empty() {
@@ -628,8 +691,18 @@ fn evict_cold_spans(frame: u64) {
             .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
             .collect();
         let owned_cnt = snap.iter().filter(|x| x.2).count();
-        let min_age = if owned_cnt > 256 { 90 } else { 180 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
+        let min_age = if critical {
+            3
+        } else if hard {
+            7
+        } else if pressured {
+            16
+        } else if owned_cnt > 256 {
+            90
+        } else {
+            180
+        };
+        select_evictable_spans(&snap, frame, min_age, owned_bytes_limit, owned_count_limit, max_evict)
     };
     if candidates.is_empty() {
         return;
@@ -644,7 +717,7 @@ fn evict_cold_spans(frame: u64) {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         for key in candidates {
             let Some(w) = spans.get(&key) else { continue };
-            let min_age = if w.owned { 4 } else { 30 };
+            let min_age = floor_age(w.owned);
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < min_age {
                 continue;
             }
@@ -848,8 +921,22 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize);
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut place = find(&map, va as usize);
+    let missing = match place {
+        None => Some((va as usize, len.max(1) as usize)),
+        Some(p) if (p.left as u64) < len => {
+            let end_va = va as usize + p.left;
+            (!map.contains_key(&end_va)).then(|| (end_va, (len as usize).saturating_sub(p.left).max(1)))
+        }
+        _ => None,
+    };
+    if let Some((need_at, need_len)) = missing {
+        drop(map);
+        let _ = wrap_committed_for(need_at, need_len);
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        place = find(&map, va as usize);
+    }
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
@@ -971,10 +1058,10 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     // slices), coalesce across an aligned 4 MiB chunk so adjacent buffers in
     // the same streaming heap share one `MTLBuffer` instead of creating one
     // residency allocation per small buffer.
-    const BUF_COALESCE: usize = 4 << 20;
-    if !same_section && all_slices && run_end.saturating_sub(run_start) < BUF_COALESCE {
-        let chunk_lo = run_start & !(BUF_COALESCE - 1);
-        let chunk_hi = chunk_lo.saturating_add(BUF_COALESCE).max(run_end);
+    let buf_coalesce = small_ws_coalesce(4 << 20);
+    if !same_section && all_slices && run_end.saturating_sub(run_start) < buf_coalesce {
+        let chunk_lo = run_start & !(buf_coalesce - 1);
+        let chunk_hi = chunk_lo.saturating_add(buf_coalesce).max(run_end);
         while run_start > chunk_lo {
             let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
             if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
@@ -1187,6 +1274,177 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
         return;
     }
+}
+
+static PENDING_ARRIVALS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn record_committed(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+    let mut new_start = at;
+    let mut new_end = at.saturating_add(len);
+    let overlapping: Vec<usize> = map
+        .range(..=new_end)
+        .rev()
+        .take_while(|&(&s, &l)| s.saturating_add(l) >= new_start)
+        .map(|(&s, _)| s)
+        .collect();
+    for s in overlapping {
+        if let Some(l) = map.remove(&s) {
+            new_start = new_start.min(s);
+            new_end = new_end.max(s.saturating_add(l));
+        }
+    }
+    if new_end > new_start {
+        map.insert(new_start, new_end - new_start);
+    }
+}
+
+fn remove_committed(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return map.remove(&at);
+    }
+    let end = at.saturating_add(len);
+    let keys: Vec<usize> = map
+        .range(..end)
+        .rev()
+        .take_while(|&(&s, &l)| s.saturating_add(l) > at)
+        .map(|(&s, _)| s)
+        .collect();
+    let mut clipped = Vec::new();
+    for s in keys {
+        if let Some(l) = map.remove(&s) {
+            let e = s.saturating_add(l);
+            if s < at {
+                clipped.push((s, at - s));
+            }
+            if e > end {
+                clipped.push((end, e - end));
+            }
+        }
+    }
+    for (s, l) in clipped {
+        map.insert(s, l);
+    }
+    Some(len)
+}
+
+fn remove_committed_intervals(map: &mut BTreeMap<usize, usize>, intervals: &[(usize, usize)]) {
+    for &(at, end) in intervals {
+        if end > at {
+            remove_committed(map, at, end - at);
+        }
+    }
+}
+
+/// Records committed title memory `[at, at + len)`: small allocations wrap
+/// immediately, while large pools (`> EAGER_COMMIT_MAX`) defer to lazy 16 MiB
+/// chunk wrapping on first GPU access.
+pub(crate) fn commit(at: usize, len: usize) {
+    if super::metal().is_none() || len == 0 {
+        return;
+    }
+    if len <= EAGER_COMMIT_MAX {
+        wrap(at, len);
+        return;
+    }
+    let overlap_existing = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        has_overlap(&map, at, len)
+    };
+    if overlap_existing {
+        wrap(at, len);
+        return;
+    }
+    let mut committed = COMMITTED.write().unwrap_or_else(|e| e.into_inner());
+    record_committed(&mut committed, at, len);
+}
+
+fn wrap_committed_for(va: usize, len: usize) -> bool {
+    let range = {
+        let committed = COMMITTED.read().unwrap_or_else(|e| e.into_inner());
+        committed
+            .range(..=va)
+            .next_back()
+            .and_then(|(&s, &l)| (va < s.saturating_add(l)).then_some((s, s.saturating_add(l))))
+    };
+    let Some((c_start, c_end)) = range else {
+        return false;
+    };
+    let Some(m) = super::metal() else {
+        return false;
+    };
+    let first_chunk = (va & !(LAZY_COMMIT_CHUNK - 1)).max(c_start);
+    let req_end = va.saturating_add(len.max(1)).min(c_end);
+    let last_chunk_end = (req_end.saturating_add(LAZY_COMMIT_CHUNK - 1) & !(LAZY_COMMIT_CHUNK - 1)).min(c_end);
+    let mut any = false;
+    let mut cur = first_chunk;
+    while cur < last_chunk_end {
+        let chunk_end = cur.saturating_add(LAZY_COMMIT_CHUNK).min(last_chunk_end);
+        let probe = va.clamp(cur, chunk_end.saturating_sub(1));
+        let gap = {
+            let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            if find(&map, probe).is_some() && !has_overlap(&map, cur, chunk_end - cur) {
+                None
+            } else {
+                let prev_end = map.range(..=probe).next_back().map_or(0, |(&s, w)| s.saturating_add(w.len));
+                let next_start = map.range(probe.saturating_add(1)..).next().map_or(usize::MAX, |(&s, _)| s);
+                let glo = cur.max(prev_end);
+                let ghi = chunk_end.min(next_start);
+                (glo < ghi && probe >= glo && probe < ghi).then_some((glo, ghi - glo))
+            }
+        };
+        if let Some((w_at, w_len)) = gap
+            && let Some(wrapped) = wrap_writable(m, w_at, w_len)
+        {
+            let _committed = COMMITTED.read().unwrap_or_else(|e| e.into_inner());
+            let still_ok = _committed
+                .range(..=w_at)
+                .next_back()
+                .is_some_and(|(&s, &l)| w_at.saturating_add(w_len) <= s.saturating_add(l));
+            let mut inserted = false;
+            if still_ok {
+                let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                if !has_overlap(&map, w_at, w_len) {
+                    let adj_touched = map
+                        .range(..w_at)
+                        .next_back()
+                        .is_some_and(|(&s, prev)| s + prev.len == w_at && prev.touched.load(Ordering::Acquire))
+                        || map
+                            .get(&w_at.saturating_add(w_len))
+                            .is_some_and(|next| next.touched.load(Ordering::Acquire));
+                    let id = super::pages::added(w_at as u64, w_len as u64, wrapped.gpu);
+                    map.insert(
+                        w_at,
+                        Wrap {
+                            len: w_len,
+                            handle: wrapped.handle,
+                            base_offset: 0,
+                            gpu: wrapped.gpu,
+                            id,
+                            wrap_id: next_wrap_id(),
+                            owned: true,
+                            touched: AtomicBool::new(false),
+                            last_used: AtomicU64::new(crate::frame::current()),
+                        },
+                    );
+                    WRAPPED.fetch_add(w_len as u64, Ordering::Relaxed);
+                    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+                    if adj_touched {
+                        note_grown_wrap(w_at);
+                    }
+                    inserted = true;
+                }
+            }
+            drop(_committed);
+            if inserted {
+                any = true;
+                PENDING_ARRIVALS.lock().unwrap_or_else(|e| e.into_inner()).push((w_at as u64, w_len as u64));
+            } else {
+                m.release(wrapped.handle);
+            }
+        }
+        cur = chunk_end;
+    }
+    any
 }
 
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
@@ -1599,8 +1857,24 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame.is_multiple_of(30) && frame > 0 {
+    let arrivals: Vec<(u64, u64)> = {
+        let mut q = PENDING_ARRIVALS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for (at, len) in arrivals {
+        crate::descriptor::metal::wraps_arrived(at, len);
+    }
+    let pressure = super::under_memory_pressure();
+    let critical = {
+        let ws = super::working_set();
+        ws > 0 && super::device_allocated() > ws * 84 / 100
+    };
+    let tex_period = if critical { 2 } else if pressure { 3 } else { 30 };
+    if frame > 0 && frame.is_multiple_of(tex_period) {
         super::texture::evict_unused(frame);
+    }
+    let span_period = if critical { 3 } else if pressure { 6 } else { 12 };
+    if frame > 0 && frame.is_multiple_of(span_period) {
         evict_cold_spans(frame);
     }
     let Some(m) = super::metal() else { return };
@@ -1616,10 +1890,11 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         }
     }
     let Some(finished) = finished else { return };
+    let wait_frames = if pressure { 0 } else { GRAVE_FRAMES };
     let mut popped = Vec::new();
     {
         let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
+        while grave.front().is_some_and(|&(at, _)| at + wait_frames <= finished) {
             if let Some((_, item)) = grave.pop_front() {
                 popped.push(item);
             }
@@ -1746,8 +2021,16 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let committed_len = {
+            let mut committed = COMMITTED.write().unwrap_or_else(|e| e.into_inner());
+            remove_committed(&mut committed, at, len)
+        };
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        let len = if len == 0 {
+            committed_len.or_else(|| map.get(&at).map(|w| w.len)).unwrap_or(1)
+        } else {
+            len
+        };
         remove_in(&mut map, at, len)
     };
     if !removed.is_empty() {
@@ -1820,8 +2103,16 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let committed_len = {
+            let mut committed = COMMITTED.write().unwrap_or_else(|e| e.into_inner());
+            remove_committed(&mut committed, at, len)
+        };
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        let len = if len == 0 {
+            committed_len.or_else(|| map.get(&at).map(|w| w.len)).unwrap_or(1)
+        } else {
+            len
+        };
         remove_in(&mut map, at, len)
     };
     finish_deferred_removed(removed)
@@ -1845,6 +2136,10 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut committed = COMMITTED.write().unwrap_or_else(|e| e.into_inner());
+            remove_committed_intervals(&mut committed, &intervals);
+        }
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         remove_intervals_in(&mut map, &intervals)
     };
@@ -1992,13 +2287,17 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
 
 /// Diagnostic breakdown of `WRAPS` and `SPANS` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
-    let (mut wo_c, mut wo_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64);
+    let (mut wo_c, mut wo_b, mut wt_c, mut wt_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         for w in map.values() {
             if w.owned {
                 wo_c += 1;
                 wo_b += w.len as u64;
+                if w.touched.load(Ordering::Relaxed) {
+                    wt_c += 1;
+                    wt_b += w.len as u64;
+                }
             } else {
                 ws_c += 1;
                 ws_b += w.len as u64;
@@ -2024,9 +2323,20 @@ pub(crate) fn debug_stats() -> String {
             }
         }
     }
+    let (comm_c, comm_b) = {
+        let committed = COMMITTED.read().unwrap_or_else(|e| e.into_inner());
+        let sum: usize = committed.values().sum();
+        (committed.len() as u64, sum as u64)
+    };
+    let grave_c = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let (pin_c, pin_buried) = PIN_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or((0, 0), |s| (s.counts.len(), s.buried.len()));
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M touched={wt_c}/{}M) committed={comm_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} grave={grave_c} pin={pin_c}/{pin_buried}",
+        wo_b >> 20, wt_b >> 20, comm_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
     )
 }
 
@@ -2342,5 +2652,22 @@ mod tests {
         assert!(segment_valid(&pins, u1, g1));
         note_removed_wraps(&[202]);
         assert!(!segment_valid(&pins, u1, g1), "removing a pinned wrap invalidates segment");
+    }
+
+    #[test]
+    fn committed_region_map_merges_splits_and_handles_full_release() {
+        let mut c = BTreeMap::new();
+        record_committed(&mut c, 0x1000_0000, 0x2000_0000);
+        record_committed(&mut c, 0x3000_0000, 0x1000_0000);
+        assert_eq!(c.get(&0x1000_0000), Some(&0x3000_0000));
+
+        // Partial unmap punches a clean hole leaving both outer halves.
+        assert_eq!(remove_committed(&mut c, 0x2000_0000, 0x1000_0000), Some(0x1000_0000));
+        assert_eq!(c.get(&0x1000_0000), Some(&0x1000_0000));
+        assert_eq!(c.get(&0x3000_0000), Some(&0x1000_0000));
+
+        // Full release with len == 0 removes by base key and returns original length.
+        assert_eq!(remove_committed(&mut c, 0x1000_0000, 0), Some(0x1000_0000));
+        assert!(!c.contains_key(&0x1000_0000));
     }
 }

@@ -432,8 +432,8 @@ fn pump(s: &mut State) {
     let submit_batch = |items: Vec<(Arc<Segment>, bool)>| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
-        const NEXT_MAX_SEGS: usize = 48;
-        const NEXT_MAX_WORDS: usize = 56_000;
+        const NEXT_MAX_SEGS: usize = 256;
+        const NEXT_MAX_WORDS: usize = 262_144;
         let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
@@ -717,7 +717,7 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
-                        const MAX_MERGED_WORDS: usize = 56_000;
+                        const MAX_MERGED_WORDS: usize = 262_144;
                         while matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })

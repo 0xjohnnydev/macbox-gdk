@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +102,8 @@ pub(crate) struct InitArgs {
     pub(crate) errors: u64,
     /// A PE word the library adds each command buffer's GPU time to (ns).
     pub(crate) gpu_ns: u64,
+    /// A PE word the library updates with `MTLDevice.currentAllocatedSize`.
+    pub(crate) allocated: u64,
     pub(crate) max_buffer: u64,
     pub(crate) working_set: u64,
     pub(crate) unified: u64,

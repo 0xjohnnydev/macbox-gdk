@@ -73,9 +73,21 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+/// `MTLDevice.currentAllocatedSize` updated by the bridge (bytes, 0 if unknown).
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
+}
+
+pub(crate) fn device_allocated() -> u64 {
+    ALLOCATED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn under_memory_pressure() -> bool {
+    let ws = working_set();
+    let pct = if ws < (18 << 30) { 72 } else { 72 };
+    ws > 0 && device_allocated() > ws * pct / 100
 }
 
 fn make() -> Result<Metal, String> {
@@ -97,6 +109,7 @@ fn make() -> Result<Metal, String> {
         completion: COMPLETED.as_ptr() as u64,
         errors: ERRORS.as_ptr() as u64,
         gpu_ns: GPU_NS.as_ptr() as u64,
+        allocated: ALLOCATED.as_ptr() as u64,
         max_buffer: 0,
         working_set: 0,
         unified: 0,

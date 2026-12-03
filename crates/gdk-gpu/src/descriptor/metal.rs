@@ -161,6 +161,7 @@ struct SlotMeta {
     wrap_id: u64,
     null_view: u64,
     missed_va: u64,
+    missed_target: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     texback: Option<usize>,
@@ -383,46 +384,51 @@ impl MetalHeap {
         }
     }
 
-    /// Re-mirrors any slots forgotten by [`forget_uses`] once new wraps have
-    /// arrived since the last check.
+    /// Re-mirrors any slots forgotten by [`forget_uses`] or awaiting a lazily
+    /// allocated target once new wraps or targets arrive.
     pub(crate) fn sync_forgotten(&self, start: u64, step: u64) {
-        let epoch = crate::metal::memory::wrap_epoch();
-        if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
-            return;
-        }
-        let mut slots = {
-            let mut list = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
-            if list.is_empty() {
-                self.forgotten_epoch.store(epoch, Ordering::Release);
+        for _ in 0..2 {
+            let epoch = forgot_epoch();
+            if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
                 return;
             }
-            self.forgotten_epoch.store(epoch, Ordering::Release);
-            std::mem::take(&mut *list)
-        };
-        slots.sort_unstable();
-        slots.dedup();
-        let mut reg_end = 0u64;
-        let mut reg_ok = false;
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for i in slots {
-            if i >= self.count {
-                continue;
-            }
-            let at = start + u64::from(i) * step;
-            if at >= reg_end {
-                let (end, ok) = crate::host::source_region(at as usize);
-                reg_end = end as u64;
-                reg_ok = ok;
-            }
-            if reg_ok {
-                match ranges.last_mut() {
-                    Some((_, last)) if *last == i => *last = i + 1,
-                    _ => ranges.push((i, i + 1)),
+            let mut slots = {
+                let mut list = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+                if list.is_empty() {
+                    self.forgotten_epoch.store(epoch, Ordering::Release);
+                    return;
+                }
+                self.forgotten_epoch.store(epoch, Ordering::Release);
+                std::mem::take(&mut *list)
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            let mut reg_end = 0u64;
+            let mut reg_ok = false;
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for i in slots {
+                if i >= self.count {
+                    continue;
+                }
+                let at = start + u64::from(i) * step;
+                if at >= reg_end {
+                    let (end, ok) = crate::host::source_region(at as usize);
+                    reg_end = end as u64;
+                    reg_ok = ok;
+                }
+                if reg_ok {
+                    match ranges.last_mut() {
+                        Some((_, last)) if *last == i => *last = i + 1,
+                        _ => ranges.push((i, i + 1)),
+                    }
                 }
             }
-        }
-        if !ranges.is_empty() {
-            self.sync_ranges(&ranges, start, step);
+            if !ranges.is_empty() {
+                self.sync_ranges(&ranges, start, step);
+            }
+            if self.forgotten_epoch.load(Ordering::Acquire) != u64::MAX {
+                break;
+            }
         }
     }
 
@@ -908,6 +914,7 @@ impl MetalHeap {
         let mut old_tex = None;
         let mut old_depth = None;
         let mut meta = SlotMeta::default();
+        let target_epoch_before = crate::metal::texture::target_epoch();
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
@@ -980,7 +987,19 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
-        if meta.missed_va != 0 {
+        if meta.missed_target != 0 {
+            let heap_addr = self as *const MetalHeap as usize;
+            let retry_target = {
+                note_missed_target(meta.missed_target, heap_addr, index);
+                crate::metal::texture::target_epoch() != target_epoch_before
+                    && crate::metal::texture::has_target(meta.missed_target)
+            };
+            if retry_target {
+                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            }
+        } else if meta.missed_va != 0 {
             let heap_addr = self as *const MetalHeap as usize;
             let page = meta.missed_va >> 16;
             let retry_now = {
@@ -1205,13 +1224,59 @@ fn forget_uses(wrap_id: u64) {
 /// so only newly arriving wraps covering that exact page re-queue those slots.
 static MISSED_WAITS: Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>> = Mutex::new(None);
 static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Descriptor slots holding SRVs for target resources not yet bound as
+/// render/depth/UAV/copy/clear destinations, keyed by exact target memory.
+static MISSED_TARGETS: Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>> = Mutex::new(None);
+static MISSED_TARGETS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn note_missed_slot(page: u64, heap: usize, slot: u32) {
-    let mut map = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = map.get_or_insert_with(HashMap::new).entry(page).or_default();
+fn forgot_epoch() -> u64 {
+    ((crate::metal::memory::wrap_epoch() & 0xffff_ffff) << 31) ^ (crate::metal::texture::target_epoch() & 0x7fff_ffff)
+}
+
+fn note_missed_in(
+    map: &Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>>,
+    count: &std::sync::atomic::AtomicUsize,
+    key: u64,
+    heap: usize,
+    slot: u32,
+) {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let list = guard.get_or_insert_with(HashMap::new).entry(key).or_default();
     if !list.contains(&(heap, slot)) {
         list.push((heap, slot));
-        MISSED_WAITS_COUNT.fetch_add(1, Ordering::Release);
+        count.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn note_missed_slot(page: u64, heap: usize, slot: u32) {
+    note_missed_in(&MISSED_WAITS, &MISSED_WAITS_COUNT, page, heap, slot);
+}
+
+fn note_missed_target(memory: u64, heap: usize, slot: u32) {
+    note_missed_in(&MISSED_TARGETS, &MISSED_TARGETS_COUNT, memory, heap, slot);
+}
+
+fn wake_missed_slots(woken: Vec<(usize, u32)>) {
+    if woken.is_empty() {
+        return;
+    }
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
+    for (heap, slot) in woken {
+        by_heap.entry(heap).or_default().push(slot);
+    }
+    for (heap, slots) in by_heap {
+        let Some(h) = heaps.get(&heap) else { continue };
+        for &slot in &slots {
+            if (slot as usize) < h.keys.len() {
+                h.keys[slot as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            }
+        }
+        h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&slots);
+        h.forgotten_epoch.store(u64::MAX, Ordering::Release);
     }
 }
 
@@ -1242,34 +1307,33 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
         }
         out
     };
-    if woken.is_empty() {
-        return;
-    }
-    let heaps: HashMap<usize, Arc<MetalHeap>> = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
-    };
-    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
-    for (heap, slot) in woken {
-        by_heap.entry(heap).or_default().push(slot);
-    }
-    for (heap, slots) in by_heap {
-        let Some(h) = heaps.get(&heap) else { continue };
-        for &slot in &slots {
-            if (slot as usize) < h.keys.len() {
-                h.keys[slot as usize].store(FORGOTTEN_KEY, Ordering::Release);
-            }
-        }
-        h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&slots);
-        h.forgotten_epoch.store(u64::MAX, Ordering::Release);
-    }
+    wake_missed_slots(woken);
 }
 
-fn forget_missed_heap(heap: usize) {
-    if MISSED_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+/// Wakes any SRV descriptor slots waiting on lazy target `memory` once allocated.
+pub(crate) fn target_arrived(memory: u64) {
+    if memory == 0 || MISSED_TARGETS_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let woken = {
+        let mut guard = MISSED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return };
+        let Some(list) = map.remove(&memory) else { return };
+        MISSED_TARGETS_COUNT.fetch_sub(list.len(), Ordering::Release);
+        list
+    };
+    wake_missed_slots(woken);
+}
+
+fn forget_missed_in(
+    map: &Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>>,
+    count: &std::sync::atomic::AtomicUsize,
+    heap: usize,
+) {
+    if count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_mut() else { return };
     let mut removed = 0usize;
     map.retain(|_, list| {
@@ -1279,8 +1343,13 @@ fn forget_missed_heap(heap: usize) {
         !list.is_empty()
     });
     if removed > 0 {
-        MISSED_WAITS_COUNT.fetch_sub(removed, Ordering::Release);
+        count.fetch_sub(removed, Ordering::Release);
     }
+}
+
+fn forget_missed_heap(heap: usize) {
+    forget_missed_in(&MISSED_WAITS, &MISSED_WAITS_COUNT, heap);
+    forget_missed_in(&MISSED_TARGETS, &MISSED_TARGETS_COUNT, heap);
 }
 
 impl Drop for MetalHeap {
@@ -1546,12 +1615,41 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
 /// in its own format): its Metal view's id. The texture is listed for the
 /// uploads before submissions (`crate::metal::texture::refresh_viewed`).
 fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Option<Entry> {
+    let srv_floor = if unordered { 0 } else { crate::metal::texture::srv_mip_floor(resource) };
+    texture_entry_with_floor(resource, desc, unordered, meta, srv_floor)
+}
+
+fn texture_entry_with_floor(
+    resource: This,
+    desc: Option<&[u32; 10]>,
+    unordered: bool,
+    meta: &mut SlotMeta,
+    srv_floor: u32,
+) -> Option<Entry> {
     use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
-    // memory's texture in that format.
-    let t = match desc.map(|d| d[0]) {
-        Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi)?,
-        _ => crate::metal::texture::texture(resource)?,
+    // memory's texture in that format; allow coarse-only SRVs to defer
+    // allocating unviewed finer mip levels.
+    let req_min_mip = if unordered {
+        0
+    } else {
+        match desc {
+            None => srv_floor,
+            Some(d) if matches!(d[1], 6 | 7) => srv_floor,
+            Some(d) => d[4].max(srv_floor),
+        }
+    };
+    let dxgi = desc.map_or(0, |d| d[0]);
+    let t = if unordered {
+        crate::metal::texture::texture_for_view(resource, dxgi, req_min_mip)?
+    } else {
+        match crate::metal::texture::texture_for_view_srv(resource, dxgi, req_min_mip) {
+            Ok(t) => t,
+            Err(mem) => {
+                meta.missed_target = mem;
+                return None;
+            }
+        }
     };
     if !t.target {
         meta.texture = Some(t.clone());
@@ -1621,12 +1719,14 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
     let Some(d) = desc else {
-        crate::metal::texture::note_viewed_mip(&t, 0);
+        let eff_level = if unordered { 0 } else { t.base_mip };
+        let eff_levels = t.mips.saturating_sub(eff_level).max(1);
+        crate::metal::texture::note_viewed_mip(&t, eff_level);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
-        if format != t.format || swizzle != 0 {
+        if format != t.format || swizzle != 0 || eff_level > 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
-            let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
+            let view = t.view((format, t.kind, eff_level, eff_levels, 0, slices, swizzle))?;
             return Some(Entry { gpu: 0, view: view.resource_id, metadata: 0 });
         }
         return Some(Entry { gpu: 0, view: t.resource_id, metadata: 0 });
@@ -1673,8 +1773,13 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     };
     // Clamp level/levels and slice/slices to the texture's actual extents:
     // console/D3D12 descriptors frequently pass 15 / 4095 for "all remaining".
-    let level = level.min(t.mips.saturating_sub(1));
-    let levels = levels.min(t.mips.saturating_sub(level)).max(1);
+    let mut level = level.min(t.mips.saturating_sub(1));
+    let mut levels = levels.min(t.mips.saturating_sub(level)).max(1);
+    if !unordered && level < t.base_mip {
+        let end = level.saturating_add(levels).min(t.mips);
+        level = t.base_mip.min(t.mips.saturating_sub(1));
+        levels = end.saturating_sub(level).max(1);
+    }
     crate::metal::texture::note_viewed_mip(&t, level);
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
@@ -2842,5 +2947,60 @@ mod tests {
             assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
             assert_eq!(vm_state_at(p as u64).0, "free");
         }
+    }
+
+    #[test]
+    fn lazy_target_srv_defers_allocation_until_target_arrives() {
+        let Some(views) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED lazy_target_srv_defers_allocation_until_target_arrives: no Metal bridge");
+            return;
+        };
+        let res = crate::resource::test_target_texture(128, 128, 87, 1, 1); // ALLOW_RENDER_TARGET
+        let (mem, _) = crate::resource::texture_memory(res).expect("target texture memory");
+        let mem_addr = mem as u64;
+        assert!(!crate::metal::texture::has_target(mem_addr));
+        let mut meta = SlotMeta::default();
+        assert!(texture_entry(res, None, false, &mut meta).is_none(), "SRV of unwritten target must defer");
+        assert_eq!(meta.missed_target, mem_addr);
+        let null_id = null_view(None, false).view;
+        note_missed_target(mem_addr, std::ptr::from_ref::<MetalHeap>(&*views) as usize, 1);
+        let live_tex = crate::metal::texture::texture(res).expect("target allocation on write");
+        assert!(crate::metal::texture::has_target(mem_addr));
+        assert!(views.forgotten_epoch.load(Ordering::Acquire) == u64::MAX);
+        assert!(views.forgotten.lock().unwrap_or_else(|e| e.into_inner()).contains(&1));
+        let mut meta2 = SlotMeta::default();
+        let real = texture_entry(res, None, false, &mut meta2).expect("SRV must resolve once target exists");
+        assert_eq!(meta2.missed_target, 0);
+        assert_eq!(real.view, live_tex.resource_id);
+        assert_ne!(real.view, null_id);
+    }
+
+    #[test]
+    fn mip_capped_srv_view_clamps_to_base_mip() {
+        let Some(_) = crate::metal::metal() else {
+            println!("SKIPPED mip_capped_srv_view_clamps_to_base_mip: no Metal bridge");
+            return;
+        };
+        let res = crate::resource::test_mip_texture(128, 128, 8, 98, 0, 0);
+        let tex = crate::metal::texture::texture_for_view(res, 0, 2).expect("coarse texture");
+        assert_eq!(tex.base_mip, 2);
+        let mut meta = SlotMeta::default();
+        // When the mip floor keeps base_mip at 2, none-desc SRVs reuse the coarse texture.
+        let full = texture_entry_with_floor(res, None, false, &mut meta, 2)
+            .expect("none-desc SRV clamps to base_mip");
+        assert_eq!(full.view, tex.resource_id);
+        // Explicit SRVs asking for mip 0..all or 0..1 clamp cleanly to base_mip without promoting.
+        let desc_all = [0u32, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+        let clamped_all = texture_entry_with_floor(res, Some(&desc_all), false, &mut meta, 2)
+            .expect("explicit SRV clamps to base_mip");
+        assert_eq!(clamped_all.view, tex.resource_id);
+        let desc_one = [0u32, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        let clamped_one = texture_entry_with_floor(res, Some(&desc_one), false, &mut meta, 2)
+            .expect("single-mip SRV clamps to base_mip");
+        assert_ne!(clamped_one.view, 0);
+        // Dropping the floor to 0 promotes to mip 0.
+        let promoted = texture_entry_with_floor(res, None, false, &mut meta, 0)
+            .expect("uncapped SRV promotes to mip 0");
+        assert_ne!(promoted.view, tex.resource_id);
     }
 }

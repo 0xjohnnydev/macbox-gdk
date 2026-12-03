@@ -702,6 +702,8 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // Selective host FP16 allowlist/denylist (`MACBOX_F16_HOST` / `MACBOX_F16_HOST_DENY`).
+    options.f16_host = crate::mac_switches::f16_host_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
@@ -725,6 +727,8 @@ pub(crate) fn host_linked(
     merge_rows: u8,
     load: impl Fn() -> (Vec<u8>, Option<Vec<u8>>) + Send + Sync,
 ) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+    let mut options = options;
+    options.f16_host = crate::mac_switches::f16_host_for_linked(mesh_hash, pixel_hash);
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
     let translate = move || {
         let (mesh, pixel) = load();

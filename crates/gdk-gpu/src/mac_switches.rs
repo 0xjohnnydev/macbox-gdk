@@ -761,23 +761,101 @@ mod wide_load_tests {
 /// From staged-copy (credit upstream): whether 16-bit float results are the
 /// host's conversion and the fused `v_fma_f16` an f32 multiply-add before it
 /// (`gdk_shader::emit::Options::f16_host`, `lower::host16` there): only
-/// with `MACBOX_F16_HOST=1`. The results are the exact forms' where the
-/// host's conversion rounds to nearest even and keeps f16 denormals, apart
-/// from a fused multiply-add whose f32 sum lands on an f16 midpoint (one
-/// f16 ulp). D3DMetal's conversion is measured by
-/// `tools/macos/f16-host-probe.sh`. Measured on the M4 Pro: D3DMetal's
-/// f32-to-f16 conversion truncates (217,095 of about 508,000 probed inputs
-/// one f16 step toward zero), so the switch is not exact here and must stay
-/// off.
+/// with `MACBOX_F16_HOST=1` or an allowlist of 16-char Blake3 shader hashes
+/// (`MACBOX_F16_HOST=hash1,hash2`), optionally excluding specific hashes via
+/// `MACBOX_F16_HOST_DENY=hash1,hash2`.
 pub(crate) fn f16_host() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_F16_HOST").ok().as_deref(), false);
-        if on {
-            tracing::info!("MACBOX_F16_HOST=1: 16-bit float results go through the host's conversion, fused f16 multiply-adds through an f32 multiply-add");
+    f16_host_rule().0
+}
+
+/// Whether the shader container gets native host FP16 lowering.
+pub(crate) fn f16_host_for(container: &[u8]) -> bool {
+    let (all, only, deny) = f16_host_rule();
+    if !*all && only.is_empty() {
+        return false;
+    }
+    if *all && deny.is_empty() {
+        return true;
+    }
+    let hex = blake3::hash(container).to_hex();
+    f16_host_match(*all, only, deny, &hex[..16])
+}
+
+/// Whether a linked mesh(+pixel) pair gets native host FP16 lowering.
+/// If either stage is in `MACBOX_F16_HOST_DENY`, falls back to exact software FP16.
+#[cfg(windows)]
+pub(crate) fn f16_host_for_linked(mesh_hash: &[u8; 32], pixel_hash: Option<&[u8; 32]>) -> bool {
+    let (all, only, deny) = f16_host_rule();
+    if !*all && only.is_empty() {
+        return false;
+    }
+    if *all && deny.is_empty() {
+        return true;
+    }
+    let mhex = blake3::Hash::from_bytes(*mesh_hash).to_hex();
+    let m_ok = f16_host_match(*all, only, deny, &mhex[..16]);
+    match pixel_hash {
+        Some(ph) => {
+            let phex = blake3::Hash::from_bytes(*ph).to_hex();
+            if deny.iter().any(|d| d == &mhex[..16] || d == &phex[..16]) {
+                return false;
+            }
+            m_ok || f16_host_match(*all, only, deny, &phex[..16])
         }
-        on
+        None => m_ok,
+    }
+}
+
+fn f16_host_rule() -> &'static (bool, Vec<String>, Vec<String>) {
+    static RULE: OnceLock<(bool, Vec<String>, Vec<String>)> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let rule = parse_f16_host(
+            std::env::var("MACBOX_F16_HOST").ok().as_deref(),
+            std::env::var("MACBOX_F16_HOST_DENY").ok().as_deref(),
+        );
+        if rule.0 {
+            if rule.2.is_empty() {
+                tracing::info!("MACBOX_F16_HOST=1: 16-bit float results go through the host's conversion, fused f16 multiply-adds through an f32 multiply-add");
+            } else {
+                tracing::info!(
+                    denied = ?rule.2,
+                    "MACBOX_F16_HOST=1 (selective): host FP16 active except denied shader hashes (MACBOX_F16_HOST_DENY)"
+                );
+            }
+        } else if !rule.1.is_empty() {
+            tracing::info!(
+                allowed = ?rule.1,
+                denied = ?rule.2,
+                "MACBOX_F16_HOST (allowlist): host FP16 active for listed shader hashes only"
+            );
+        }
+        rule
     })
+}
+
+fn parse_hash_list(value: Option<&str>) -> Vec<String> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn parse_f16_host(value: Option<&str>, deny: Option<&str>) -> (bool, Vec<String>, Vec<String>) {
+    let deny_list = parse_hash_list(deny);
+    let (all, only) = uav_size_with_default(value, false);
+    (all, only, deny_list)
+}
+
+fn f16_host_match(all: bool, only: &[String], deny: &[String], hex: &str) -> bool {
+    if deny.iter().any(|d| d.eq_ignore_ascii_case(hex)) {
+        return false;
+    }
+    all || only.iter().any(|a| a.eq_ignore_ascii_case(hex))
 }
 
 /// From staged-copy's `quad_pick` (credit upstream): whether quad
@@ -2230,5 +2308,26 @@ pub(crate) mod tests {
         three.update(b"atomic lock helpers");
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
+    }
+
+    #[test]
+    fn selective_f16_host_allowlist_and_denylist() {
+        let (all, only, deny) = super::parse_f16_host(None, None);
+        assert!(!all && only.is_empty() && deny.is_empty());
+        assert!(!super::f16_host_match(all, &only, &deny, "0123456789abcdef"));
+
+        let (all, only, deny) = super::parse_f16_host(Some("1"), Some("fedcba9876543210"));
+        assert!(all && only.is_empty() && deny == ["fedcba9876543210"]);
+        assert!(super::f16_host_match(all, &only, &deny, "0123456789abcdef"));
+        assert!(!super::f16_host_match(all, &only, &deny, "fedcba9876543210"));
+
+        let (all, only, deny) = super::parse_f16_host(
+            Some("0123456789abcdef,0011223344556677"),
+            Some("0011223344556677"),
+        );
+        assert!(!all);
+        assert!(super::f16_host_match(all, &only, &deny, "0123456789abcdef"));
+        assert!(!super::f16_host_match(all, &only, &deny, "0011223344556677"));
+        assert!(!super::f16_host_match(all, &only, &deny, "8899aabbccddeeff"));
     }
 }

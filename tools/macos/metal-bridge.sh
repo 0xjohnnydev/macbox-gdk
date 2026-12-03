@@ -57,6 +57,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 typedef uint32_t NTSTATUS;
@@ -584,15 +585,65 @@ static void stats_maybe_report_locked(void)
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
 
+static u64 host_mem_bytes, host_wire_limit_bytes;
+static _Atomic u64 wrap_refused_total;
+static id<NSObject> app_nap_activity;
+
+// Scoped per-process App Nap suppression (never touches global NSAppSleepDisabled).
+// Default ON once a presentation window attaches (disable with MACBOX_NO_APPNAP=0);
+// also activates in init() when MACBOX_NO_APPNAP=1 is set explicitly.
+static void app_nap_suppress(int from_init)
+{
+    const char *e = getenv("MACBOX_NO_APPNAP");
+    if (e && (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 || strcasecmp(e, "false") == 0))
+        return;
+    if (from_init && (!e || !e[0])) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+        app_nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                                          reason:@"MacBox Metal GPU rendering"];
+        if (app_nap_activity) {
+            fprintf(stderr, "macbox_metal: App Nap suppressed for this process "
+                    "(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)\n");
+        }
+    });
+}
+
+static void os_health_init(void)
+{
+    size_t sz = sizeof(host_mem_bytes);
+    if (sysctlbyname("hw.memsize", &host_mem_bytes, &sz, NULL, 0) != 0) host_mem_bytes = 0;
+    sz = sizeof(host_wire_limit_bytes);
+    if (sysctlbyname("vm.global_user_wire_limit", &host_wire_limit_bytes, &sz, NULL, 0) != 0) host_wire_limit_bytes = 0;
+
+    u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
+    int low_48g = (host_mem_bytes >= 51539607552ull && host_wire_limit_bytes > 0 && host_wire_limit_bytes < 68719476736ull);
+    int below_ws = (ws > 0 && host_wire_limit_bytes > 0 && host_wire_limit_bytes < ws);
+    if (low_48g || below_ws) {
+        fprintf(stderr,
+                "macbox_metal: WARNING: vm.global_user_wire_limit is %.1f GiB "
+                "(RAM %.1f GiB, Metal working set %.1f GiB) — GPU evictions (\"FAILED To Free\") "
+                "may cause submission stalls; run tools/macos/macos-health.sh\n",
+                host_wire_limit_bytes / 1073741824.0,
+                host_mem_bytes / 1073741824.0,
+                ws / 1073741824.0);
+    }
+    app_nap_suppress(1);
+}
+
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 static void say_memory(const char *when)
 {
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
     os_unfair_lock_unlock(&residency_lock);
-    fprintf(stderr, "macbox_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
+    u64 refused = atomic_load(&wrap_refused_total);
+    fprintf(stderr,
+            "macbox_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set"
+            " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
-            resident / 1073741824.0, count);
+            host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
 }
 
 static void make_resident(id<MTLAllocation> allocation)
@@ -631,6 +682,7 @@ static NTSTATUS init(void *p)
                 [queue addResidencySet:residency];
             }
             init_cache();
+            os_health_init();
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -722,6 +774,7 @@ static NTSTATUS make_layer(void *p)
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             });
+            app_nap_suppress(0);
         }
         CGSize size = fit_layer();
         a->width = size.width;
@@ -1209,8 +1262,7 @@ static NTSTATUS wrap(void *p)
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
         if (!b) {
-            static _Atomic u64 refused;
-            if (atomic_fetch_add(&refused, 1) < 4) {
+            if (atomic_fetch_add(&wrap_refused_total, 1) < 4) {
                 char why[96];
                 snprintf(why, sizeof(why), "a refused wrap (va=0x%llx len=%llu)", a->va, a->len);
                 say_memory(why);

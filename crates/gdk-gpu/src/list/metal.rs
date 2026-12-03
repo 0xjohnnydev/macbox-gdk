@@ -707,7 +707,7 @@ impl Recording {
         if self.pending_clears.is_empty() {
             return;
         }
-        let handle = crate::metal::texture::texture(resource).map(|t| t.handle);
+        let handle = crate::metal::texture::existing(resource).map(|t| t.handle);
         let matches = |c: &PendingClear| c.resource == resource || handle.is_some_and(|h| c.tex.handle == h);
         if !self.pending_clears.iter().any(&matches) {
             return;
@@ -751,10 +751,10 @@ impl Recording {
                 .colors
                 .iter()
                 .flatten()
-                .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == handle))
+                .any(|c| crate::metal::texture::existing(c.resource).is_some_and(|t| t.handle == handle))
                 || self
                     .depth
-                    .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
+                    .is_some_and(|d| crate::metal::texture::existing(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -2243,7 +2243,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
-                && let Some(t) = crate::metal::texture::texture(b.first)
+                && let Some(t) = crate::metal::texture::existing(b.first)
                 && format::has_depth(t.format)
                 && t.depth_twin().is_some()
             {
@@ -2281,15 +2281,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     if direct {
                         return true;
                     }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                    let Some(th) = crate::metal::texture::existing(res).map(|t| t.handle) else {
                         return false;
                     };
                     r.colors
                         .iter()
                         .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        .any(|c| crate::metal::texture::existing(c.resource).is_some_and(|t| t.handle == th))
                         || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                            crate::metal::texture::existing(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
             for &res in &touched {

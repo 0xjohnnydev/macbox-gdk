@@ -246,7 +246,7 @@ pub use physical_runs::{
 #[cfg(windows)]
 pub fn title_memory_committed(at: usize, len: usize) {
     if metal::on() && at != 0 {
-        metal::memory::wrap(at, len);
+        metal::memory::commit(at, len);
     }
 }
 

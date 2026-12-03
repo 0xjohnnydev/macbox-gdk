@@ -2746,6 +2746,13 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
     });
 }
 
+/// Whether `a` and `b` are `Depth32Float` and `Depth32Float_Stencil8`, in
+/// either order: their depth planes hold the same 32-bit floats.
+fn depth32_pair(a: u64, b: u64) -> bool {
+    use crate::metal::format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
+    matches!((a, b), (DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8) | (DEPTH32_FLOAT_STENCIL8, DEPTH32_FLOAT))
+}
+
 /// Commands dropped on the Metal backend: `[indirect, resolve, other]`.
 static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -2892,6 +2899,39 @@ impl Recording {
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    return true;
+                }
+                // The depth plane between a depth-stencil texture and a depth
+                // texture of the same depth format (D32_FLOAT_S8X24 and
+                // D32_FLOAT): Metal copies no texels between two formats, but
+                // its blits move a depth-stencil texture's depth plane to and
+                // from a buffer, so bounce it through one.
+                if from.format != to.format && depth32_pair(from.format, to.format) {
+                    let whole = level_size(&from, level);
+                    let (origin, size) = region(source_box, whole, whole, at, level_size(&to, to_level));
+                    if size.contains(&0) {
+                        return true;
+                    }
+                    let row = u64::from(size[0]) * 4;
+                    let image = row * u64::from(size[1]);
+                    let bytes = (image * u64::from(size[2])) as usize;
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))) else {
+                        return false;
+                    };
+                    self.end_pass();
+                    self.fresh(&from);
+                    self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
+                    self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+                    let s = &mut self.current.stream;
+                    s.barrier();
+                    s.download(from.handle, level, slice, origin, size, buf.handle, 0, row, image);
+                    s.barrier();
+                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
+                    s.barrier();
+                    to.gpu_wrote();
+                    self.current.keep.extend([from, to]);
+                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.note_texback(dst.resource);
                     return true;
                 }
                 let whole = level_size(&from, level);

@@ -586,6 +586,13 @@ pub(crate) fn take_phase_stats(frames: f64) -> String {
     )
 }
 
+/// The phase counters as they stand (ns): the submit worker's idle time,
+/// full uploads, heap syncs, reaps, resolves and completions.
+pub(crate) fn phase_sums() -> [u64; 6] {
+    [&SUBMIT_WAIT_NS, &UPLOAD_FULL_NS, &SYNC_HEAPS_NS, &REAP_NS, &RESOLVE_NS, &COMPLETE_NS]
+        .map(|c| c.load(Ordering::Relaxed))
+}
+
 /// The CPU time spent bringing viewed textures up to date since the last call.
 pub(crate) fn take_upload_ns() -> u64 {
     UPLOAD_NS.swap(0, Ordering::Relaxed)

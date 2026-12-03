@@ -404,6 +404,13 @@ thread_local! {
     static FOUND_OPEN: std::cell::Cell<(usize, u8)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+/// The guard lock's waits and the protection calls (us) and the
+/// exceptions, as they stand.
+pub(crate) fn sums() -> [u64; 3] {
+    let t = |i: usize| TIMES[i].load(Ordering::Relaxed);
+    [t(0) + t(1), t(2), FAULTS.iter().map(|f| f.load(Ordering::Relaxed)).sum()]
+}
+
 /// mac: the end of the frame line, per frame over `frames` frames: the
 /// guard lock's waits and the protection calls.
 pub(crate) fn frame_line(frames: f64) -> String {

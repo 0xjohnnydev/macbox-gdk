@@ -246,7 +246,10 @@ fn neighbours_in(map: &BTreeMap<usize, Wrap>, va: usize) -> (Option<Neighbour>, 
         len: w.len,
         distance: va.saturating_sub(base.saturating_add(w.len)),
     });
-    let above = map.range(va.saturating_add(1)..).next().map(|(&base, w)| Neighbour { base, len: w.len, distance: base - va });
+    let above = va
+        .checked_add(1)
+        .and_then(|next| map.range(next..).next())
+        .map(|(&base, w)| Neighbour { base, len: w.len, distance: base - va });
     (below, above)
 }
 

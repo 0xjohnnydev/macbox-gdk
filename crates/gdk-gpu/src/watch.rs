@@ -1749,7 +1749,9 @@ impl Tracked {
         let mut asked: Vec<(usize, usize, Vec<usize>, Vec<usize>)> = Vec::with_capacity(reqs.len());
         let mut page_reqs: Vec<(usize, usize)> = Vec::new();
         let mut all_hot: Vec<usize> = Vec::new();
-        for (req_idx, &(t, from, to)) in reqs.iter().enumerate() {
+        let mut any_whole = false;
+        let copies_on = crate::nmt_pages::copies();
+        for &(t, from, to) in reqs {
             let (from, to) = (from.max(t.start), to.min(t.end));
             if from >= to {
                 asked.push((from, to, Vec::new(), Vec::new()));
@@ -1772,18 +1774,34 @@ impl Tracked {
                 .collect();
             // `MACBOX_NMT_PAGES`, as in `take_split`: pages left unguarded
             // for this tracker stay in its changed set and are copied again.
-            if t.changed.3 && crate::nmt_pages::copies() {
+            if t.changed.3 && copies_on {
                 t.keep_zero_copy_open(&mut whole);
             }
-            if crate::nmt_pages::views() && !whole.is_empty() {
-                let (rest, kept) = t.split_many_views(&guards_read(), &whole);
-                whole = rest;
-                crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
-            }
-            for &p in &whole {
-                page_reqs.push((p, req_idx));
+            if !whole.is_empty() {
+                any_whole = true;
             }
             asked.push((from, to, pages, whole));
+        }
+        // Check `MACBOX_NMT_PAGES=views` under a single shared `GUARDS` hold
+        // for the whole batch instead of acquiring `GUARDS` per request.
+        if crate::nmt_pages::views() && any_whole {
+            let g = guards_read();
+            let mut kept_total = 0u64;
+            for (req_idx, (_, _, _, whole)) in asked.iter_mut().enumerate() {
+                if !whole.is_empty() {
+                    let (rest, kept) = reqs[req_idx].0.split_many_views(&g, whole);
+                    *whole = rest;
+                    kept_total += kept;
+                }
+            }
+            if kept_total > 0 {
+                crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept_total);
+            }
+        }
+        for (req_idx, (_, _, _, whole)) in asked.iter().enumerate() {
+            for &p in whole {
+                page_reqs.push((p, req_idx));
+            }
         }
         let mut unmapped: Vec<usize> = Vec::new();
         if !page_reqs.is_empty() {

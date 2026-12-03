@@ -2378,6 +2378,31 @@ static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
 
+// MetalFX temporal upscaling needs a process with a valid code signature.
+// Without one the Neural Engine refuses to compile the scaler's model. After
+// that, under load, the scaler's command buffers have been seen to take about
+// 4 s each and time out, and after a few such timeouts macOS ignores all of
+// this process's work. Wine runs every program as its loader
+// (lib/wine/x86_64-unix/wine), which setup.sh signs. csops has no public
+// header: CS_OPS_STATUS is 0 and CS_VALID is 0x1.
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+static int mfx_temporal_allowed(void)
+{
+    static _Atomic int known = -1;
+    int v = atomic_load(&known);
+    if (v < 0) {
+        uint32_t flags = 0;
+        int ok = csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & 0x1u) != 0;
+        int expect = -1;
+        if (atomic_compare_exchange_strong(&known, &expect, ok) && !ok)
+            fprintf(stderr, "macbox_metal: MetalFX temporal upscaling is off and spatial is used: this process has no valid code signature, "
+                            "so the Neural Engine refuses the temporal scaler and the GPU would time out. The title still jitters its frames for temporal, "
+                            "so the image shimmers. Run ./setup.sh to sign Wine's loader, or set MACBOX_FIDELITYFX_METALFX=spatial for a steady image.\n");
+        v = ok;
+    }
+    return v;
+}
+
 static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage req_usage, NSMutableArray *cb_retain)
 {
     MTLTextureUsage need = req_usage | MTLTextureUsageShaderRead;
@@ -3794,7 +3819,8 @@ static NTSTATUS submit(void *p)
                 }
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
-                if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]) {
+                if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
+                    && mfx_temporal_allowed()) {
                     int auto_exp = ((uflags & 0x20ull) != 0) || !exp_tex;
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;

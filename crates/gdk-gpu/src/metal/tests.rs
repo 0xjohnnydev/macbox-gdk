@@ -1221,3 +1221,372 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
         m.release(h);
     }
 }
+
+fn fg_f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = (bits & 0x007f_ffff) >> 13;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+fn fg_f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let mant = u32::from(h & 0x03ff);
+    if exp == 0 {
+        f32::from_bits(sign)
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((u32::from(exp) + 112) << 23) | (mant << 13))
+    }
+}
+
+#[test]
+fn metalfx_frame_interpolator_works() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_frame_interpolator_works") else { return };
+    const W: u32 = 640;
+    const H: u32 = 360;
+
+    let make_tex = |format: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(W),
+            height: u64::from(H),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("FG test texture")
+    };
+
+    let prev_t = make_tex(format::mtl::RGBA16_FLOAT, 1 | 4);
+    let curr_t = make_tex(format::mtl::RGBA16_FLOAT, 1 | 4);
+    let out_t = make_tex(format::mtl::RGBA16_FLOAT, 1 | 2 | 4);
+    let depth_t = make_tex(format::mtl::R32_FLOAT, 1);
+    let motion_t = make_tex(format::mtl::RG16_FLOAT, 1);
+    let ui_t = make_tex(format::mtl::RGBA8_UNORM, 1);
+
+    let c_row = u64::from(W) * 8;
+    let c_img = c_row * u64::from(H);
+    let d_row = u64::from(W) * 4;
+    let d_img = d_row * u64::from(H);
+    let m_row = u64::from(W) * 4;
+    let m_img = m_row * u64::from(H);
+    let u_row = u64::from(W) * 4;
+    let u_img = u_row * u64::from(H);
+
+    let up_prev = m.new_buffer(c_img as usize).expect("up_prev");
+    let up_curr = m.new_buffer(c_img as usize).expect("up_curr");
+    let up_d = m.new_buffer(d_img as usize).expect("up_d");
+    let up_m = m.new_buffer(m_img as usize).expect("up_m");
+    let up_u = m.new_buffer(u_img as usize).expect("up_u");
+    let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+
+    // Static crisp UI marker at [512..528) x [52..68) (magenta).
+    // SAFETY: `up_u` is a fresh shared Metal buffer of `u_img` bytes.
+    let u_s = unsafe { std::slice::from_raw_parts_mut(up_u.cpu as *mut u8, u_img as usize) };
+    for y in 0..H {
+        for x in 0..W {
+            let i = ((y * W + x) * 4) as usize;
+            if (512..528).contains(&x) && (52..68).contains(&y) {
+                u_s[i..i + 4].copy_from_slice(&[255, 0, 255, 255]);
+            } else {
+                u_s[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    let mut init_s = Stream::default();
+    init_s.upload(up_u.handle, 0, u_row, u_img, ui_t.handle, 0, 0, [0; 3], [W, H, 1]);
+    let s0 = m.submit(&mut init_s).expect("upload ui");
+    assert!(m.wait(s0, Duration::from_secs(5)) >= s0);
+
+    let errors_before = m.errors();
+    let bg_h = fg_f32_to_f16(0.05);
+    let fg_h = fg_f32_to_f16(0.95);
+    let one_h = fg_f32_to_f16(1.0);
+    let zero_h = fg_f32_to_f16(0.0);
+    let mv_dx = fg_f32_to_f16(-24.0);
+
+    // 4 continuous frames: x0 = 120, 144, 168, 192 (step +24 px/frame).
+    // On frame 3: prev=[168..248) center 207.5, curr=[192..272) center 231.5, midpoint=219.5.
+    for frame in 0u32..4 {
+        let prev_x0 = if frame == 0 { 120 } else { 120 + (frame - 1) * 24 };
+        let curr_x0 = 120 + frame * 24;
+        // SAFETY: previous submit completed via `m.wait`.
+        let prev_s = unsafe { std::slice::from_raw_parts_mut(up_prev.cpu as *mut u16, (c_img / 2) as usize) };
+        let curr_s = unsafe { std::slice::from_raw_parts_mut(up_curr.cpu as *mut u16, (c_img / 2) as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(up_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(up_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..H {
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                let in_prev = x >= prev_x0 && x < prev_x0 + 80 && (120..240).contains(&y);
+                let in_curr = x >= curr_x0 && x < curr_x0 + 80 && (120..240).contains(&y);
+                if in_prev {
+                    prev_s[i * 4..i * 4 + 4].copy_from_slice(&[fg_h, fg_h, bg_h, one_h]);
+                } else {
+                    prev_s[i * 4..i * 4 + 4].copy_from_slice(&[bg_h, bg_h, bg_h, one_h]);
+                }
+                if in_curr {
+                    curr_s[i * 4..i * 4 + 4].copy_from_slice(&[fg_h, fg_h, bg_h, one_h]);
+                    d_s[i] = 0.8;
+                    m_s[i * 2] = if frame == 0 { zero_h } else { mv_dx };
+                    m_s[i * 2 + 1] = zero_h;
+                } else {
+                    curr_s[i * 4..i * 4 + 4].copy_from_slice(&[bg_h, bg_h, bg_h, one_h]);
+                    d_s[i] = 0.1;
+                    m_s[i * 2] = zero_h;
+                    m_s[i * 2 + 1] = zero_h;
+                }
+            }
+        }
+        let mut s = Stream::default();
+        s.upload(up_prev.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [W, H, 1]);
+        s.upload(up_curr.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [W, H, 1]);
+        s.upload(up_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [W, H, 1]);
+        s.upload(up_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [W, H, 1]);
+        s.barrier();
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: ui_t.handle,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 1000.0,
+            fov_deg: 60.0,
+            aspect_ratio: W as f32 / H as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 3 {
+            s.download(out_t.handle, 0, 0, [0; 3], [W, H, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "fg frame {frame} timed out");
+    }
+    assert_eq!(m.errors(), errors_before, "Metal error during MTLFXFrameInterpolator");
+
+    // SAFETY: frame 3 download completed.
+    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u16, (c_img / 2) as usize) };
+    let sample = |x: u32, y: u32| -> [f32; 3] {
+        let i = (y * W + x) as usize * 4;
+        [fg_f16_to_f32(out[i]), fg_f16_to_f32(out[i + 1]), fg_f16_to_f32(out[i + 2])]
+    };
+    let mut sum_wx = 0.0f64;
+    let mut sum_w = 0.0f64;
+    for x in 150..290 {
+        let c = sample(x, 180);
+        assert!(c.iter().all(|v| v.is_finite()), "NaN/Inf in interpolated row at x={x}: {c:?}");
+        let w = (f64::from(c[0]) + f64::from(c[1])) * 0.5 - 0.1;
+        if w > 0.0 {
+            sum_wx += w * f64::from(x);
+            sum_w += w;
+        }
+    }
+    assert!(sum_w > 10.0, "interpolated bright block missing (sum_w={sum_w})");
+    let centroid = sum_wx / sum_w;
+    // On macOS 26+ (MTLFXFrameInterpolator active), centroid sits at ~219.5;
+    // on older macOS (blit copy fallback), curr_t sits at ~231.5.
+    assert!(
+        (213.0..=233.0).contains(&centroid),
+        "unexpected interpolated/fallback centroid: {centroid:.2}"
+    );
+    let bg_px = sample(40, 40);
+    assert!(bg_px[0] < 0.2 && bg_px[1] < 0.2 && bg_px[2] < 0.2, "bg_px={bg_px:?}");
+    // When MetalFX FG ran (centroid near 219.5), the static UI marker is composited crisp.
+    if centroid < 226.0 {
+        let ui_px = sample(520, 60);
+        assert!(
+            ui_px[0] > 0.8 && ui_px[1] < 0.2 && ui_px[2] > 0.8,
+            "UI overlay pixel expected crisp magenta, got {ui_px:?}"
+        );
+    }
+
+    for h in [
+        prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle, ui_t.handle,
+        up_prev.handle, up_curr.handle, up_d.handle, up_m.handle, up_u.handle, rb_o.handle,
+    ] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn metalfx_temporal_to_interpolator_chain_works() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_temporal_to_interpolator_chain_works") else { return };
+    const IW: u32 = 320;
+    const IH: u32 = 180;
+    const OW: u32 = 640;
+    const OH: u32 = 360;
+
+    let make_tex = |w: u32, h: u32, format: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("chain test texture")
+    };
+
+    let color_in = make_tex(IW, IH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let depth_t = make_tex(IW, IH, format::mtl::R32_FLOAT, 1);
+    let motion_t = make_tex(IW, IH, format::mtl::RG16_FLOAT, 1);
+    let up_prev = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+    let up_curr = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+    let fg_out = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+
+    let c_row = u64::from(IW) * 4;
+    let c_img = c_row * u64::from(IH);
+    let d_row = u64::from(IW) * 4;
+    let d_img = d_row * u64::from(IH);
+    let m_row = u64::from(IW) * 4;
+    let m_img = m_row * u64::from(IH);
+    let o_row = u64::from(OW) * 4;
+    let o_img = o_row * u64::from(OH);
+
+    let stg_c = m.new_buffer(c_img as usize).expect("stg_c");
+    let stg_d = m.new_buffer(d_img as usize).expect("stg_d");
+    let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
+    let rb_o = m.new_buffer(o_img as usize).expect("rb_o");
+
+    let errors_before = m.errors();
+    let zero_h = fg_f32_to_f16(0.0);
+    // Box moves +12 px/frame at 320x180 (+24 px at 640x360).
+    let mv_dx = fg_f32_to_f16(-12.0);
+    let mut prev_h = up_prev.handle;
+    let mut curr_h = up_curr.handle;
+
+    for frame in 0..4u32 {
+        let bx0 = 60 + frame * 12;
+        let bx1 = bx0 + 40;
+        // SAFETY: previous submit completed via `m.wait`.
+        let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..IH {
+            for x in 0..IW {
+                let i = (y * IW + x) as usize;
+                let inside = x >= bx0 && x < bx1 && (60..120).contains(&y);
+                if inside {
+                    c_s[i * 4..i * 4 + 4].copy_from_slice(&[240, 240, 20, 255]);
+                    d_s[i] = 0.85;
+                    m_s[i * 2] = if frame == 0 { zero_h } else { mv_dx };
+                    m_s[i * 2 + 1] = zero_h;
+                } else {
+                    c_s[i * 4..i * 4 + 4].copy_from_slice(&[12, 12, 12, 255]);
+                    d_s[i] = 0.10;
+                    m_s[i * 2] = zero_h;
+                    m_s[i * 2 + 1] = zero_h;
+                }
+            }
+        }
+        let mut s = Stream::default();
+        s.upload(stg_c.handle, 0, c_row, c_img, color_in.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.barrier();
+        // Stage 1: MTLFXTemporalScaler upscales 320x180 -> 640x360 into `curr_h` (scale=1.0 in input px).
+        let tflags = 0x08u64 | 0x20 | (u64::from(frame == 0) << 16);
+        s.temporal_upscale(
+            color_in.handle,
+            depth_t.handle,
+            motion_t.handle,
+            0,
+            0,
+            curr_h,
+            [IW, IH],
+            [OW, OH],
+            [IW, IH],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            1.0,
+            0.0,
+            tflags,
+        );
+        // Stage 2: MTLFXFrameInterpolator interpolates prev_h -> curr_h at 640x360 using 320x180 depth+MV
+        // with input-pixel motion_scale = [1.0, 1.0] (NOT [2.0, 2.0]).
+        if frame >= 1 {
+            s.metalfx_interpolate(&MetalfxInterpolate {
+                color: curr_h,
+                prev_color: prev_h,
+                depth: depth_t.handle,
+                motion: motion_t.handle,
+                ui: 0,
+                output: fg_out.handle,
+                motion_scale: [1.0, 1.0],
+                jitter: [0.0, 0.0],
+                delta_time: 1.0 / 60.0,
+                near_plane: 0.1,
+                far_plane: 1000.0,
+                fov_deg: 60.0,
+                aspect_ratio: OW as f32 / OH as f32,
+                reset_history: frame == 1,
+                depth_reversed: true,
+                ui_composited: false,
+            });
+        }
+        if frame == 3 {
+            s.download(fg_out.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, o_row, o_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("chain frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "chain frame {frame} timed out");
+        std::mem::swap(&mut prev_h, &mut curr_h);
+    }
+    assert_eq!(m.errors(), errors_before, "Metal error during temporal->interpolator chain");
+
+    // Frame 2 box at 640x360: [168..248) center 207.5; frame 3: [192..272) center 231.5 -> midpoint 219.5.
+    // SAFETY: frame 3 download completed.
+    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, o_img as usize) };
+    let mut sum_wx = 0.0f64;
+    let mut sum_w = 0.0f64;
+    for x in 140..300u32 {
+        let i = (180 * OW + x) as usize * 4;
+        let r = f64::from(out[i]) / 255.0;
+        let g = f64::from(out[i + 1]) / 255.0;
+        let w = (r + g) * 0.5 - 0.15;
+        if w > 0.0 {
+            sum_wx += w * f64::from(x);
+            sum_w += w;
+        }
+    }
+    assert!(sum_w > 10.0, "chained temporal->FG bright block missing (sum_w={sum_w})");
+    let centroid = sum_wx / sum_w;
+    println!("MTLFXTemporalScaler->MTLFXFrameInterpolator chain centroid={centroid:.2} (expected ~219.5)");
+    assert!(
+        (218.0..=233.0).contains(&centroid),
+        "chained temporal->FG midpoint expected near 219.5 (or ~231.5 on pre-macOS 26 fallback), got {centroid:.2}"
+    );
+
+    for h in [
+        color_in.handle, depth_t.handle, motion_t.handle, up_prev.handle, up_curr.handle, fg_out.handle,
+        stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
+    ] {
+        m.release(h);
+    }
+}

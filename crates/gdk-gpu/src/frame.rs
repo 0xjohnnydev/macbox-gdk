@@ -48,7 +48,6 @@ pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(any(feature = "diagnostics", test))]
 fn test_interval(requested: Duration, hz: Option<&str>) -> Duration {
     hz.and_then(|hz| hz.parse::<u32>().ok())
         .and_then(|hz| Duration::from_secs(1).checked_div(hz))
@@ -70,10 +69,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    #[cfg(feature = "diagnostics")]
     let interval = test_interval(requested, std::env::var("MACBOX_FRAME_HZ").ok().as_deref());
-    #[cfg(not(feature = "diagnostics"))]
-    let interval = requested;
     if interval != requested {
         tracing::info!(?interval, ?requested, "frame interval override");
     } else {

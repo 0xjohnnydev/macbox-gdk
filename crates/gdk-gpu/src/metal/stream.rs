@@ -68,6 +68,34 @@ pub(crate) enum Kind {
     TemporalUpscale = 28,
     /// Hardware MSAA ResolveSubresource (color or depth, with non-RT fallback).
     Resolve = 29,
+    /// MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+):
+    /// generates an intermediate frame from `prev_color` and `color` using
+    /// depth, motion vectors, and an optional crisp UI overlay.
+    #[cfg(test)]
+    MetalfxInterpolate = 31,
+}
+
+/// Parameters for [`Stream::metalfx_interpolate`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetalfxInterpolate {
+    pub(crate) color: Handle,
+    pub(crate) prev_color: Handle,
+    pub(crate) depth: Handle,
+    pub(crate) motion: Handle,
+    pub(crate) ui: Handle,
+    pub(crate) output: Handle,
+    /// Motion vector scale in input-depth/motion pixel units (NOT output/input).
+    pub(crate) motion_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) delta_time: f32,
+    pub(crate) near_plane: f32,
+    pub(crate) far_plane: f32,
+    pub(crate) fov_deg: f32,
+    pub(crate) aspect_ratio: f32,
+    pub(crate) reset_history: bool,
+    pub(crate) depth_reversed: bool,
+    pub(crate) ui_composited: bool,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -422,6 +450,33 @@ impl Stream {
                 u64::from(dst_level) | (u64::from(dst_slice) << 16),
                 format,
                 u64::from(depth),
+            ],
+        );
+    }
+
+    /// Generates an intermediate frame via `MTLFXFrameInterpolator` (macOS 26+),
+    /// falling back to a color copy when frame interpolation is unavailable.
+    #[cfg(test)]
+    pub(crate) fn metalfx_interpolate(&mut self, desc: &MetalfxInterpolate) {
+        let flags = u64::from(desc.reset_history)
+            | (u64::from(desc.depth_reversed) << 1)
+            | (u64::from(desc.ui_composited) << 2);
+        self.push(
+            Kind::MetalfxInterpolate,
+            &[
+                flags,
+                desc.color,
+                desc.prev_color,
+                desc.depth,
+                desc.motion,
+                desc.ui,
+                desc.output,
+                pair(desc.motion_scale[0], desc.motion_scale[1]),
+                pair(desc.jitter[0], desc.jitter[1]),
+                pair(desc.delta_time, desc.near_plane),
+                pair(desc.far_plane, desc.fov_deg),
+                u64::from(desc.aspect_ratio.to_bits()),
+                0,
             ],
         );
     }

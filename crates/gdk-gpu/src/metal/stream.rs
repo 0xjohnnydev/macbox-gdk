@@ -66,6 +66,26 @@ pub(crate) enum Kind {
     /// MetalFX temporal (or spatial) upscaling with depth, motion vectors,
     /// exposure, reactive mask, jitter, motion scale, and sharpening.
     TemporalUpscale = 28,
+    /// GPU compute detile from a snapshotted staging buffer into private
+    /// scratch, then blit into a private `MTLTexture` (`MACBOX_METAL_GPU_DETILE=1`).
+    DetileUpload = 30,
+}
+
+/// Parameters for one [`Kind::DetileUpload`] command.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DetileUpload {
+    pub(crate) src_buf: Handle,
+    pub(crate) src_buf_offset: u64,
+    pub(crate) src_bias: u64,
+    pub(crate) src_len: u64,
+    pub(crate) tex: Handle,
+    pub(crate) dst_row_bytes: u64,
+    pub(crate) dst_image_bytes: u64,
+    pub(crate) info: gdk_formats::texture::GpuDetileInfo,
+    pub(crate) mip: u32,
+    pub(crate) slice: u32,
+    pub(crate) origin: [u32; 3],
+    pub(crate) size: [u32; 3],
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -392,6 +412,37 @@ impl Stream {
                 pack_f32(pre_exposure, sharpness),
                 flags,
                 0,
+            ],
+        );
+    }
+
+    /// Detiles a subresource (or row band) on the GPU into a private scratch
+    /// buffer and blits it into `d.tex`.
+    pub(crate) fn detile_upload(&mut self, d: &DetileUpload) {
+        let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+        let i = &d.info;
+        self.push(
+            Kind::DetileUpload,
+            &[
+                d.src_buf,
+                d.src_buf_offset,
+                d.src_bias,
+                d.src_len,
+                d.tex,
+                i.slice_size,
+                i.mip_offset,
+                d.dst_row_bytes,
+                d.dst_image_bytes,
+                pack(i.width, i.rows),
+                pack(i.depth, i.row_start),
+                pack(i.first_slice, i.pitch),
+                pack(i.tail_x, i.tail_y),
+                pack(i.x_bits, i.y_bits),
+                pack(i.z_bits, i.meta),
+                pack(d.mip, d.slice),
+                pack(d.origin[0], d.origin[1]),
+                pack(d.origin[2], d.size[0]),
+                pack(d.size[1], d.size[2]),
             ],
         );
     }

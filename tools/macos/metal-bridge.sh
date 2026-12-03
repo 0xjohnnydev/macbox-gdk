@@ -63,7 +63,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 16
+#define ABI 17
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2057,6 +2057,9 @@ enum {
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_SPATIAL_UPSCALE = 27,
     K_TEMPORAL_UPSCALE = 28,
+    K_DETILE_UPLOAD = 30, // src_buf, src_buf_off, src_bias, src_len, tex, slice_size, mip_off, dst_row, dst_img,
+                          // w|rows, depth|row_start, first_slice|pitch, tail_x|tail_y, x_bits|y_bits, z_bits|meta,
+                          // mip|slice, ox|oy, oz|sx, sy|sz (19 operands)
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -2570,6 +2573,135 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
+// GPU compute kernel for Xbox RDNA 2 non-XOR texture detiling (MACBOX_METAL_GPU_DETILE=1).
+// Reads tiled bytes from a snapshotted staging buffer into a pooled private linear scratch buffer,
+// followed by a GPU blit into the private MTLTexture (supports BC1-BC7, sRGB, 1D/2D/2DArray/3D
+// thick/thin, mip tails, and partial row bands).
+static const char *DETILE_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct DetileParams {\n"
+    "    ulong src_bias;\n"
+    "    ulong src_len;\n"
+    "    ulong slice_size;\n"
+    "    ulong mip_offset;\n"
+    "    ulong dst_row_bytes;\n"
+    "    ulong dst_image_bytes;\n"
+    "    uint src_sub_off;\n"
+    "    uint width;\n"
+    "    uint rows;\n"
+    "    uint depth;\n"
+    "    uint row_start;\n"
+    "    uint first_slice;\n"
+    "    uint pitch;\n"
+    "    uint tail_x;\n"
+    "    uint tail_y;\n"
+    "    uint x_bits;\n"
+    "    uint y_bits;\n"
+    "    uint z_bits;\n"
+    "    uint meta;\n"
+    "    uint _pad;\n"
+    "};\n"
+    "static inline uint spread_bits(uint coord, uint bit_map, uint nbits) {\n"
+    "    uint out = 0u;\n"
+    "    for (uint i = 0u; i < nbits; i++) {\n"
+    "        out |= ((coord >> i) & 1u) << ((bit_map >> (i * 4u)) & 15u);\n"
+    "    }\n"
+    "    return out;\n"
+    "}\n"
+    "kernel void detile_to_linear(device const uchar *src [[buffer(0)]],\n"
+    "                             device uchar *dst [[buffer(1)]],\n"
+    "                             constant DetileParams &p [[buffer(2)]],\n"
+    "                             uint3 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width || gid.y >= p.rows || gid.z >= p.depth) return;\n"
+    "    uint elem_log2  = p.meta & 15u;\n"
+    "    uint block_log2 = (p.meta >> 4u) & 31u;\n"
+    "    uint bw_log2    = (p.meta >> 9u) & 15u;\n"
+    "    uint bh_log2    = (p.meta >> 13u) & 15u;\n"
+    "    uint bd_log2    = (p.meta >> 17u) & 15u;\n"
+    "    bool is_linear  = ((p.meta >> 21u) & 1u) != 0u;\n"
+    "    bool is_thick   = ((p.meta >> 22u) & 1u) != 0u;\n"
+    "    uint elem_bytes = 1u << elem_log2;\n"
+    "    uint x = gid.x;\n"
+    "    uint y = p.row_start + gid.y;\n"
+    "    uint z_abs = p.first_slice + gid.z;\n"
+    "    uint slice = is_thick ? (z_abs >> bd_log2) : z_abs;\n"
+    "    uint z_in  = is_thick ? (z_abs & ((1u << bd_log2) - 1u)) : 0u;\n"
+    "    ulong base = ulong(slice) * p.slice_size + p.mip_offset;\n"
+    "    ulong tiled_off;\n"
+    "    if (is_linear) {\n"
+    "        tiled_off = base + (ulong(y) * ulong(p.pitch) + ulong(x)) * ulong(elem_bytes);\n"
+    "    } else {\n"
+    "        uint tx = x + p.tail_x;\n"
+    "        uint ty = y + p.tail_y;\n"
+    "        uint bx = tx >> bw_log2;\n"
+    "        uint by = ty >> bh_log2;\n"
+    "        uint lx = tx & ((1u << bw_log2) - 1u);\n"
+    "        uint ly = ty & ((1u << bh_log2) - 1u);\n"
+    "        uint pitch_blocks = p.pitch >> bw_log2;\n"
+    "        ulong blocks = ulong(by) * ulong(pitch_blocks) + ulong(bx);\n"
+    "        uint intra = spread_bits(lx, p.x_bits, bw_log2)\n"
+    "                   | spread_bits(ly, p.y_bits, bh_log2)\n"
+    "                   | spread_bits(z_in, p.z_bits, bd_log2);\n"
+    "        tiled_off = base + (blocks << block_log2) + ulong(intra);\n"
+    "    }\n"
+    "    ulong d_off = ulong(gid.z) * p.dst_image_bytes\n"
+    "                + ulong(gid.y) * p.dst_row_bytes\n"
+    "                + ulong(gid.x) * ulong(elem_bytes);\n"
+    "    if (tiled_off < p.src_bias || (tiled_off - p.src_bias) + ulong(elem_bytes) > p.src_len) {\n"
+    "        for (uint i = 0u; i < elem_bytes; i++) dst[d_off + i] = 0u;\n"
+    "        return;\n"
+    "    }\n"
+    "    ulong s_off = (tiled_off - p.src_bias) + ulong(p.src_sub_off);\n"
+    "    if (elem_bytes == 16u) {\n"
+    "        if (((s_off | d_off) & 15ul) == 0ul) {\n"
+    "            *(device uint4 *)(dst + d_off) = *(device const uint4 *)(src + s_off);\n"
+    "        } else {\n"
+    "            for (uint i = 0u; i < 16u; i++) dst[d_off + i] = src[s_off + i];\n"
+    "        }\n"
+    "    } else if (elem_bytes == 8u) {\n"
+    "        if (((s_off | d_off) & 7ul) == 0ul) {\n"
+    "            *(device uint2 *)(dst + d_off) = *(device const uint2 *)(src + s_off);\n"
+    "        } else {\n"
+    "            for (uint i = 0u; i < 8u; i++) dst[d_off + i] = src[s_off + i];\n"
+    "        }\n"
+    "    } else if (elem_bytes == 4u) {\n"
+    "        if (((s_off | d_off) & 3ul) == 0ul) {\n"
+    "            *(device uint *)(dst + d_off) = *(device const uint *)(src + s_off);\n"
+    "        } else {\n"
+    "            for (uint i = 0u; i < 4u; i++) dst[d_off + i] = src[s_off + i];\n"
+    "        }\n"
+    "    } else if (elem_bytes == 2u) {\n"
+    "        if (((s_off | d_off) & 1ul) == 0ul) {\n"
+    "            *(device ushort *)(dst + d_off) = *(device const ushort *)(src + s_off);\n"
+    "        } else {\n"
+    "            dst[d_off] = src[s_off]; dst[d_off + 1u] = src[s_off + 1u];\n"
+    "        }\n"
+    "    } else {\n"
+    "        for (uint i = 0u; i < elem_bytes; i++) dst[d_off + i] = src[s_off + i];\n"
+    "    }\n"
+    "}\n";
+
+struct detile_params {
+    u64 src_bias, src_len, slice_size, mip_offset, dst_row_bytes, dst_image_bytes;
+    uint32_t src_sub_off, width, rows, depth, row_start, first_slice, pitch, tail_x, tail_y;
+    uint32_t x_bits, y_bits, z_bits, meta, _pad;
+};
+
+static id<MTLComputePipelineState> detile_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:DETILE_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"detile_to_linear"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "macbox_metal: detile_to_linear failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
+
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
@@ -2792,6 +2924,7 @@ static NTSTATUS submit(void *p)
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0;
         u64 sync_depth_run_bytes = 0, sync_depth_run_count = 0;
+        u64 detile_total_bytes = 0, detile_max_single = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (l == 0) break;
@@ -2825,6 +2958,12 @@ static NTSTATUS submit(void *p)
                     sync_depth_run_count++;
                     if (sync_depth_run_bytes > sync_depth_max_bytes) sync_depth_max_bytes = sync_depth_run_bytes;
                 }
+            } else if (k == K_DETILE_UPLOAD && l == 20) {
+                u64 img = w[i + 9];
+                u64 depth = w[i + 11] & 0xffffffffu;
+                u64 need = ((img * depth) + 255ull) & ~255ull;
+                detile_total_bytes += need;
+                if (need > detile_max_single) detile_max_single = need;
             }
             if (!is_write_sdepth) {
                 sync_depth_run_bytes = 0;
@@ -2832,19 +2971,28 @@ static NTSTATUS submit(void *p)
             }
             i += l;
         }
-        static u64 rect_ring_serial[16], depth_ring_serial[16];
-        static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
+        u64 detile_scratch_bytes = 0;
+        if (detile_total_bytes > 0) {
+            u64 cap = 32ull << 20;
+            if (detile_max_single > cap) cap = detile_max_single;
+            detile_scratch_bytes = detile_total_bytes < cap ? detile_total_bytes : cap;
+        }
+        static u64 rect_ring_serial[16], depth_ring_serial[16], detile_ring_serial[16];
+        static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16], detile_ring_buf[16];
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
-        int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
+        int scratch_slot = -1, rect_slot = -1, depth_slot = -1, detile_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
+        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes || detile_scratch_bytes) ? event.signaledValue : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
             : nil;
         id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
             ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, 16, sync_depth_max_bytes, done_serial, &depth_slot)
+            : nil;
+        id<MTLBuffer> detile_scratch = detile_scratch_bytes > 0
+            ? acquire_private_scratch(detile_ring_buf, detile_ring_serial, 16, detile_scratch_bytes, done_serial, &detile_slot)
             : nil;
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
@@ -4119,6 +4267,102 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_DETILE_UPLOAD: {
+                if (len != 20) { ok = 0; break; }
+                __unsafe_unretained id<MTLComputePipelineState> dp = detile_pipeline();
+                if (!dp || !detile_scratch) { ok = 0; break; }
+                u64 cap = detile_scratch.length;
+                // Batch contiguous K_DETILE_UPLOAD commands into disjoint slices of `detile_scratch`
+                // so a streaming burst runs as ONE compute encoder + ONE fence + ONE blit encoder.
+                u64 run_end = at, run_bytes = 0, run_count = 0;
+                while (run_end < a->words) {
+                    u64 rh = w[run_end], rk = rh & 0xffff, rl = (rh >> 16) & 0xffff;
+                    if (rk != K_DETILE_UPLOAD || rl != 20) break;
+                    const u64 *ro = w + run_end + 1;
+                    u64 depth = ro[10] & 0xffffffffu;
+                    u64 need = ((ro[8] * depth) + 255ull) & ~255ull;
+                    if (run_count > 0 && run_bytes + need > cap) break;
+                    if (need > cap) { ok = 0; break; }
+                    run_bytes += need;
+                    run_count++;
+                    run_end += rl;
+                }
+                if (!ok || run_count == 0) break;
+                COMPUTE
+                if (compute_dirty) {
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    compute_dirty = 0;
+                }
+                [compute setComputePipelineState:dp];
+                RESET_COMPUTE_CACHE();
+                u64 dst_off = 0;
+                for (u64 ci = at; ci < run_end; ci += 20) {
+                    const u64 *ro = w + ci + 1;
+                    u64 src_buf_h = ro[0];
+                    u64 src_buf_off = ro[1];
+                    u64 width_e = ro[9] & 0xffffffffu;
+                    u64 rows_e = ro[9] >> 32;
+                    u64 depth = ro[10] & 0xffffffffu;
+                    u64 need = ((ro[8] * depth) + 255ull) & ~255ull;
+                    if (src_buf_h && ro[4] && width_e && rows_e && depth) {
+                        u64 aligned_src_off = src_buf_off & ~15ull;
+                        struct detile_params prm = {
+                            .src_bias = ro[2],
+                            .src_len = ro[3],
+                            .slice_size = ro[5],
+                            .mip_offset = ro[6],
+                            .dst_row_bytes = ro[7],
+                            .dst_image_bytes = ro[8],
+                            .src_sub_off = (uint32_t)(src_buf_off & 15ull),
+                            .width = (uint32_t)width_e,
+                            .rows = (uint32_t)rows_e,
+                            .depth = (uint32_t)depth,
+                            .row_start = (uint32_t)(ro[10] >> 32),
+                            .first_slice = (uint32_t)(ro[11] & 0xffffffffu),
+                            .pitch = (uint32_t)(ro[11] >> 32),
+                            .tail_x = (uint32_t)(ro[12] & 0xffffffffu),
+                            .tail_y = (uint32_t)(ro[12] >> 32),
+                            .x_bits = (uint32_t)(ro[13] & 0xffffffffu),
+                            .y_bits = (uint32_t)(ro[13] >> 32),
+                            .z_bits = (uint32_t)(ro[14] & 0xffffffffu),
+                            .meta = (uint32_t)(ro[14] >> 32),
+                            ._pad = 0,
+                        };
+                        [compute setBuffer:OBJ(src_buf_h) offset:aligned_src_off atIndex:0];
+                        [compute setBuffer:detile_scratch offset:dst_off atIndex:1];
+                        [compute setBytes:&prm length:sizeof(prm) atIndex:2];
+                        [compute dispatchThreadgroups:MTLSizeMake((width_e + 7) / 8, (rows_e + 7) / 8, depth)
+                                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    }
+                    dst_off += need;
+                }
+                GPROF_TAG(4);
+                compute_dirty = 1;
+                BLIT
+                dst_off = 0;
+                for (u64 ci = at; ci < run_end; ci += 20) {
+                    const u64 *ro = w + ci + 1;
+                    u64 width_e = ro[9] & 0xffffffffu;
+                    u64 rows_e = ro[9] >> 32;
+                    u64 depth = ro[10] & 0xffffffffu;
+                    u64 need = ((ro[8] * depth) + 255ull) & ~255ull;
+                    if (ro[0] && ro[4] && width_e && rows_e && depth) {
+                        u64 dm = ro[15] & 0xffffffffu, ds = ro[15] >> 32;
+                        u64 ox = ro[16] & 0xffffffffu, oy = ro[16] >> 32;
+                        u64 oz = ro[17] & 0xffffffffu, sx = ro[17] >> 32;
+                        u64 sy = ro[18] & 0xffffffffu, sz = ro[18] >> 32;
+                        [blit copyFromBuffer:detile_scratch sourceOffset:dst_off
+                           sourceBytesPerRow:ro[7] sourceBytesPerImage:ro[8]
+                                  sourceSize:MTLSizeMake(sx, sy, sz)
+                                   toTexture:OBJ(ro[4]) destinationSlice:ds destinationLevel:dm
+                           destinationOrigin:MTLOriginMake(ox, oy, oz)];
+                    }
+                    dst_off += need;
+                }
+                GPROF_TAG(2);
+                at = run_end - len;
+                break;
+            }
             default:
                 ok = 0;
             }
@@ -4189,6 +4433,7 @@ static NTSTATUS submit(void *p)
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
+        if (detile_slot >= 0) detile_ring_serial[detile_slot] = serial;
         struct gprof_rec *recs_heap = NULL;
         if (gprof_sb && gprof_rc > 0 && gprof_nsamp > 0) {
             recs_heap = malloc(gprof_rc * sizeof(struct gprof_rec));
@@ -4208,6 +4453,7 @@ static NTSTATUS submit(void *p)
             (void)tlab;
             (void)rect_scratch;
             (void)depth_scratch;
+            (void)detile_scratch;
             (void)cb_retain;
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);

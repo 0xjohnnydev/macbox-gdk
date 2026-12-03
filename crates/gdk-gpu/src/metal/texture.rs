@@ -492,16 +492,51 @@ pub(crate) fn remove_slot(t: &MetalTexture) {
     }
 }
 
-struct UploadCmd {
-    buf: Handle,
-    offset: u64,
-    row: u64,
-    image: u64,
-    tex: Handle,
-    mip: u32,
-    slice: u32,
-    origin: [u32; 3],
-    size: [u32; 3],
+enum UploadCmd {
+    Blit {
+        buf: Handle,
+        offset: u64,
+        row: u64,
+        image: u64,
+        tex: Handle,
+        mip: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+    },
+    Detile(super::stream::DetileUpload),
+}
+
+impl UploadCmd {
+    fn upload_bytes(&self) -> u64 {
+        match self {
+            UploadCmd::Blit { image, size, .. } => *image * u64::from(size[2].max(1)),
+            UploadCmd::Detile(d) => d.dst_image_bytes * u64::from(d.size[2].max(1)),
+        }
+    }
+}
+
+fn emit_uploads(cmds: Vec<UploadCmd>, stream: &mut Stream) {
+    for c in cmds {
+        match c {
+            UploadCmd::Blit { buf, offset, row, image, tex, mip, slice, origin, size } => {
+                stream.upload(buf, offset, row, image, tex, mip, slice, origin, size);
+            }
+            UploadCmd::Detile(d) => stream.detile_upload(&d),
+        }
+    }
+}
+
+/// Opt-in GPU compute Xbox texture detiling (`MACBOX_METAL_GPU_DETILE=1`, off by default).
+/// Copies tiled bytes into a staging snapshot and runs a Metal compute kernel
+/// into a pooled private scratch buffer before blitting into the private `MTLTexture`.
+fn gpu_detile_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_GPU_DETILE.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MACBOX_METAL_GPU_DETILE"))
 }
 
 /// Dirty pages/checksum taken for one texture in Phase 1 before parallel detiling.
@@ -777,9 +812,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             .collect();
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
+            emit_uploads(cmds, stream);
             if let Some(s) = staging {
                 stagings.push(s);
             }
@@ -791,9 +824,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for dw in &work {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_uploads(cmds, stream);
         batch.finish().into_iter().collect()
     }
 }
@@ -951,12 +982,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             if timed {
                 UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
                 UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
-                let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
+                let b: u64 = cmds.iter().map(UploadCmd::upload_bytes).sum();
                 UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
             }
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
+            emit_uploads(cmds, stream);
             if let Some(s) = staging {
                 stagings.push(s);
             }
@@ -976,12 +1005,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         if timed {
             UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
             UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
-            let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
+            let b: u64 = cmds.iter().map(UploadCmd::upload_bytes).sum();
             UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
         }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_uploads(cmds, stream);
         batch.finish().into_iter().collect()
     };
     if let Some(t0) = t_detile {
@@ -994,6 +1021,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
 static TEST_UPLOADS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_DETILE_FAILS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_GPU_DETILES: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_FORCE_GPU_DETILE: AtomicBool = AtomicBool::new(false);
 
 /// The Metal pixel format a texture of `desc` is made in: its host format's,
 /// with a depth target's typeless family as Metal's depth format.
@@ -1776,9 +1807,7 @@ impl MetalTexture {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_uploads(cmds, stream);
         batch.finish()
     }
 
@@ -1794,9 +1823,7 @@ impl MetalTexture {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_uploads(cmds, stream);
         batch.finish()
     }
 
@@ -2168,6 +2195,7 @@ impl MetalTexture {
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            let gpu_detile = gpu_detile_enabled();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -2178,12 +2206,42 @@ impl MetalTexture {
                 let sub_bytes = (image * u64::from(depth)) as usize;
                 let mip_w = level(self.width, mip);
                 let mip_h = level(self.height, mip);
-                if let Some((rows, _)) = band {
+                if let Some((rows, tr)) = band {
                     let y_px = rows.start.saturating_mul(block_h);
                     let h_px = rows.end.saturating_mul(block_h).min(mip_h).saturating_sub(y_px);
                     let band_rows = rows.len();
                     let band_bytes = band_rows * row as usize;
                     if h_px > 0 && band_bytes > 0 {
+                        let a = tr.start.min(len);
+                        let b = tr.end.min(len);
+                        if gpu_detile
+                            && a < b
+                            && let Some(detile_info) = layout.gpu_detile_info(mip, slice, Some(rows.clone()))
+                            && let Some((stg_handle, stg_off, stg_ptr, _)) = batch.alloc(b - a)
+                        {
+                            // SAFETY: `batch.alloc(b - a)` returned a unique slice of `b - a` bytes;
+                            // `tiled` is valid for `[a..b]` under the current physical-read/snapshot guard.
+                            unsafe { std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), stg_ptr, b - a) };
+                            cmds.push(UploadCmd::Detile(super::stream::DetileUpload {
+                                src_buf: stg_handle,
+                                src_buf_offset: stg_off,
+                                src_bias: a as u64,
+                                src_len: (b - a) as u64,
+                                tex: self.handle,
+                                dst_row_bytes: row,
+                                dst_image_bytes: band_bytes as u64,
+                                info: detile_info,
+                                mip,
+                                slice,
+                                origin: [0, y_px, 0],
+                                size: [mip_w, h_px, 1],
+                            }));
+                            st.hashes[sub] = 2;
+                            uploaded_any = true;
+                            #[cfg(test)]
+                            TEST_GPU_DETILES.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -2200,7 +2258,7 @@ impl MetalTexture {
                             failed_subs.push(sub);
                             continue;
                         }
-                        cmds.push(UploadCmd {
+                        cmds.push(UploadCmd::Blit {
                             buf: handle,
                             offset,
                             row,
@@ -2240,6 +2298,35 @@ impl MetalTexture {
                     }
                     h
                 };
+                if gpu_detile
+                    && a < b
+                    && image > 0
+                    && let Some(detile_info) = layout.gpu_detile_info(mip, slice, None)
+                    && let Some((stg_handle, stg_off, stg_ptr, _)) = batch.alloc(b - a)
+                {
+                    // SAFETY: `batch.alloc(b - a)` returned a unique slice of `b - a` bytes;
+                    // `tiled` is valid for `[a..b]` under the current physical-read/snapshot guard.
+                    unsafe { std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), stg_ptr, b - a) };
+                    cmds.push(UploadCmd::Detile(super::stream::DetileUpload {
+                        src_buf: stg_handle,
+                        src_buf_offset: stg_off,
+                        src_bias: a as u64,
+                        src_len: (b - a) as u64,
+                        tex: self.handle,
+                        dst_row_bytes: row,
+                        dst_image_bytes: image,
+                        info: detile_info,
+                        mip,
+                        slice,
+                        origin: [0; 3],
+                        size: [mip_w, mip_h, depth],
+                    }));
+                    st.hashes[sub] = hash;
+                    uploaded_any = true;
+                    #[cfg(test)]
+                    TEST_GPU_DETILES.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -2271,7 +2358,7 @@ impl MetalTexture {
                     failed_subs.push(sub);
                     continue;
                 }
-                cmds.push(UploadCmd {
+                cmds.push(UploadCmd::Blit {
                     buf: handle,
                     offset,
                     row,
@@ -2394,5 +2481,163 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn gpu_detile_matches_cpu_bit_for_bit() {
+        let name = "gpu_detile_matches_cpu_bit_for_bit";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        struct ForceGuard;
+        impl Drop for ForceGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_GPU_DETILE.store(false, Ordering::Relaxed);
+            }
+        }
+        TEST_FORCE_GPU_DETILE.store(true, Ordering::Relaxed);
+        let _guard = ForceGuard;
+        let before_gpu = TEST_GPU_DETILES.load(Ordering::Relaxed);
+
+        // Exercise 2D RGBA8 SW_64KB_D (with mips + tail), 2D BC7 SW_64KB_S (multi-mip),
+        // 2DArray R16G16F SW_64KB_S, and 3D RGBA8 thick SW_64KB_S.
+        let cases: &[(u32, u32, u64, u32, u16, u16, u32)] = &[
+            (28, TEXTURE_2D, 96, 68, 1, 5, 0x10a),    // RGBA8 2D SW_64KB_D
+            (98, TEXTURE_2D, 48, 36, 1, 5, 0x109),    // BC7 2D SW_64KB_S
+            (34, TEXTURE_2D, 32, 32, 3, 3, 0x109),    // RG16F 2DArray SW_64KB_S
+            (28, TEXTURE_3D, 24, 20, 8, 3, 0x109),    // RGBA8 3D thick SW_64KB_S
+        ];
+        let level = |n: u32, mip: u32| (n >> mip).max(1);
+        for &(dxgi, dim, w, h, d_or_l, mips, swizzle_layout) in cases {
+            let res = crate::resource::test_texture(w, h, dxgi, 0);
+            let (_, mut desc) = crate::resource::texture_memory(res).expect("test desc");
+            desc.dimension = dim;
+            desc.depth_or_array_size = d_or_l;
+            desc.mip_levels = mips;
+            desc.layout = swizzle_layout;
+            let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+            let len = (layout.size as usize).next_multiple_of(1 << 16);
+            // SAFETY: fresh page-aligned allocation.
+            let mem = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!mem.is_null());
+            // SAFETY: valid for `layout.size` bytes.
+            let tiled = unsafe { std::slice::from_raw_parts_mut(mem, layout.size as usize) };
+            for (i, b) in tiled.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(53) ^ (i >> 7) ^ 0x5a) | 1) as u8;
+            }
+            let tex = make(mem as usize, &desc, 0).expect("Metal texture");
+            let mut stream = Stream::default();
+            let staging = tex.refresh(1, &mut stream);
+            assert!(staging.is_some(), "GPU detile should snapshot into staging");
+            let errors_before = m.errors();
+            let serial = m.submit(&mut stream).expect("submit GPU detile");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "GPU detile timed out");
+            assert_eq!(m.errors(), errors_before, "Metal error during GPU detile for dxgi={dxgi}");
+            drop(staging);
+
+            let elem = layout.desc.element_bytes as usize;
+            let slices = if dim == TEXTURE_3D { 1 } else { u32::from(d_or_l) };
+            for slice in 0..slices {
+                for mip in 0..u32::from(mips) {
+                    let info = &layout.mips[mip as usize];
+                    let row = info.width as usize * elem;
+                    let depth = layout.subresource_depth(mip);
+                    let image = row * info.height as usize;
+                    let total = image * depth as usize;
+                    let mut cpu = vec![0u8; total];
+                    layout
+                        .detile(tiled, mip, slice, &mut cpu, row, image)
+                        .expect("CPU reference detile");
+
+                    let rb = m.new_buffer(total.next_multiple_of(256).max(256)).expect("readback buf");
+                    let mut dl = Stream::default();
+                    dl.download(
+                        tex.handle,
+                        mip,
+                        slice,
+                        [0, 0, 0],
+                        [level(w as u32, mip), level(h, mip), depth],
+                        rb.handle,
+                        0,
+                        row as u64,
+                        image as u64,
+                    );
+                    let s2 = m.submit(&mut dl).expect("submit download");
+                    assert!(m.wait(s2, std::time::Duration::from_secs(5)) >= s2, "download timed out");
+                    assert_eq!(m.errors(), errors_before, "Metal error during download for dxgi={dxgi} mip={mip}");
+                    // SAFETY: GPU finished `s2`, `rb.cpu` has at least `total` bytes.
+                    let gpu = unsafe { std::slice::from_raw_parts(rb.cpu as *const u8, total) };
+                    assert_eq!(
+                        gpu, &cpu[..],
+                        "GPU detile mismatch vs CPU for dxgi={dxgi} dim={dim} {w}x{h}x{d_or_l} swz={swizzle_layout:#x} slice={slice} mip={mip}"
+                    );
+                    m.release(rb.handle);
+                }
+            }
+
+            // Also verify partial row-band GPU detile on the 96x68 RGBA8 SW_64KB_D case.
+            if dxgi == 28 && dim == TEXTURE_2D && w == 96 && h == 68 {
+                let band_rows = 12u32..44u32;
+                let info0 = &layout.mips[0];
+                let row = info0.width as usize * elem;
+                let band_bytes = band_rows.len() * row;
+                for b in tiled.iter_mut() {
+                    *b = b.wrapping_add(73);
+                }
+                let mut cpu_band = vec![0u8; band_bytes];
+                layout
+                    .detile_rows_band(tiled, 0, 0, &mut cpu_band, row, band_rows.clone())
+                    .expect("CPU reference band detile");
+                let dinfo = layout.gpu_detile_info(0, 0, Some(band_rows.clone())).expect("band gpu_detile_info");
+                let stg = m.new_buffer((layout.size as usize).next_multiple_of(256)).expect("band stg");
+                // SAFETY: `stg.cpu` holds `layout.size` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), stg.cpu as *mut u8, layout.size as usize) };
+                let mut bs = Stream::default();
+                bs.detile_upload(&super::super::stream::DetileUpload {
+                    src_buf: stg.handle,
+                    src_buf_offset: 0,
+                    src_bias: 0,
+                    src_len: layout.size,
+                    tex: tex.handle,
+                    dst_row_bytes: row as u64,
+                    dst_image_bytes: band_bytes as u64,
+                    info: dinfo,
+                    mip: 0,
+                    slice: 0,
+                    origin: [0, band_rows.start, 0],
+                    size: [w as u32, band_rows.len() as u32, 1],
+                });
+                let rb = m.new_buffer(band_bytes.next_multiple_of(256)).expect("band readback");
+                bs.barrier();
+                bs.download(
+                    tex.handle,
+                    0,
+                    0,
+                    [0, band_rows.start, 0],
+                    [w as u32, band_rows.len() as u32, 1],
+                    rb.handle,
+                    0,
+                    row as u64,
+                    band_bytes as u64,
+                );
+                let s3 = m.submit(&mut bs).expect("submit band GPU detile");
+                assert!(m.wait(s3, std::time::Duration::from_secs(5)) >= s3, "band GPU detile timed out");
+                assert_eq!(m.errors(), errors_before, "Metal error during band GPU detile");
+                // SAFETY: GPU finished `s3`.
+                let gpu_band = unsafe { std::slice::from_raw_parts(rb.cpu as *const u8, band_bytes) };
+                assert_eq!(gpu_band, &cpu_band[..], "GPU partial row-band detile mismatch vs CPU");
+                m.release(rb.handle);
+                m.release(stg.handle);
+            }
+
+            drop(tex);
+            // SAFETY: ours, GPU finished.
+            unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+        }
+        assert!(
+            TEST_GPU_DETILES.load(Ordering::Relaxed) > before_gpu,
+            "expected GPU detile path to execute"
+        );
     }
 }

@@ -2740,11 +2740,19 @@ impl Recording {
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
     with(this, |r| {
-        let _ = r.indirect(signature, max, records, offset, count, count_offset);
+        if !r.indirect(signature, max, records, offset, count, count_offset) {
+            DROPPED[0].fetch_add(1, Ordering::Relaxed);
+        }
     });
 }
 
-/// Resolves and unordered clears: dropped for now, counted.
+/// Commands dropped on the Metal backend: `[indirect, resolve, other]`.
+static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `(indirect, resolve, other)` commands dropped so far.
+pub(crate) fn dropped() -> [u64; 3] {
+    DROPPED.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
 
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
@@ -3045,6 +3053,40 @@ impl Recording {
         self.current.stream.barrier();
         all
     }
+
+    /// `ResolveSubresource`: resolves multisampled `src` (`src_sub`) into
+    /// single-sampled `dst` (`dst_sub`) with optional DXGI `format`.
+    fn resolve_subresource(&mut self, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) -> bool {
+        let (Some((from, src_level, src_slice, _)), Some((to, dst_level, dst_slice, _))) =
+            (texture_at(src, src_sub), texture_at(dst, dst_sub))
+        else {
+            return false;
+        };
+        let mtl_fmt = if format != 0 {
+            let pc = crate::resource::pc_format(format);
+            let f = crate::metal::format::pixel(pc);
+            if f == crate::metal::format::mtl::INVALID { 0 } else { f }
+        } else {
+            0
+        };
+        let is_depth = crate::metal::format::has_depth(from.format);
+        if mtl_fmt != 0 && crate::metal::format::has_depth(mtl_fmt) != is_depth {
+            return false;
+        }
+        self.flush_clears_for(src);
+        self.flush_clears_for(dst);
+        self.end_pass();
+        self.fresh(&from);
+        to.gpu_wrote();
+        self.note_texback(dst);
+        let s = &mut self.current.stream;
+        s.barrier();
+        s.resolve(from.handle, src_level, src_slice, to.handle, dst_level, dst_slice, mtl_fmt, is_depth);
+        s.barrier();
+        self.current.keep.push(from);
+        self.current.keep.push(to);
+        true
+    }
 }
 
 extern "system" fn copy_texture_region(
@@ -3062,7 +3104,9 @@ extern "system" fn copy_texture_region(
         return;
     };
     with(this, |r| {
-        let _ = r.copy_region(dst, [x, y, z], src, b);
+        if !r.copy_region(dst, [x, y, z], src, b) {
+            DROPPED[2].fetch_add(1, Ordering::Relaxed);
+        }
     });
 }
 
@@ -3083,7 +3127,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
-            let _ = r.copy_whole(dst, src);
+            if !r.copy_whole(dst, src) {
+                DROPPED[2].fetch_add(1, Ordering::Relaxed);
+            }
         }),
     }
 }
@@ -3092,7 +3138,17 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
     copy_resource(this, dst, src);
 }
 
-extern "system" fn resolve(_: This, _: This, _: u32, _: This, _: u32, _: u32) {}
+extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    with(this, |r| {
+        if !r.resolve_subresource(dst, dst_sub, src, src_sub, format) {
+            DROPPED[1].fetch_add(1, Ordering::Relaxed);
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(dst_sub, src_sub, format, "metal: ResolveSubresource dropped");
+            }
+        }
+    });
+}
 
 extern "system" fn clear_unordered_uint(
     this: This,

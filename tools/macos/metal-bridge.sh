@@ -63,7 +63,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 16
+#define ABI 17
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2057,6 +2057,7 @@ enum {
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_SPATIAL_UPSCALE = 27,
     K_TEMPORAL_UPSCALE = 28,
+    K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -4116,6 +4117,133 @@ static NTSTATUS submit(void *p)
                             attributeStride:(o[3] & 0xffffffffu)
                                     atIndex:6 + (o[0] & 0xffffffffu)];
                     rect_expanded_next = 1;
+                }
+                break;
+            }
+            case K_RESOLVE: {
+                if (len != 7) { ok = 0; break; }
+                if (!o[0] || !o[2]) break;
+                END_COMPUTE
+                END_BLIT
+                END_RENDER
+                id<MTLTexture> src_t = OBJ(o[0]);
+                id<MTLTexture> dst_t = OBJ(o[2]);
+                NSUInteger slvl = (NSUInteger)(o[1] & 0xffff), sslc = (NSUInteger)((o[1] >> 16) & 0xffff);
+                NSUInteger dlvl = (NSUInteger)(o[3] & 0xffff), dslc = (NSUInteger)((o[3] >> 16) & 0xffff);
+                NSUInteger sw = src_t.width >> slvl; if (!sw) sw = 1;
+                NSUInteger sh = src_t.height >> slvl; if (!sh) sh = 1;
+                NSUInteger dw = dst_t.width >> dlvl; if (!dw) dw = 1;
+                NSUInteger dh = dst_t.height >> dlvl; if (!dh) dh = 1;
+                if (src_t.sampleCount <= 1) {
+                    NSUInteger cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
+                    BLIT
+                    [blit copyFromTexture:src_t sourceSlice:sslc sourceLevel:slvl
+                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
+                                toTexture:dst_t destinationSlice:dslc destinationLevel:dlvl
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    GPROF_TAG(2);
+                    break;
+                }
+                if (dst_t.sampleCount != 1 || !(src_t.usage & MTLTextureUsageRenderTarget)) break;
+                MTLPixelFormat fmt = o[4] ? (MTLPixelFormat)o[4] : src_t.pixelFormat;
+                id<MTLTexture> src_v = src_t;
+                if (src_t.pixelFormat != fmt && (src_t.usage & MTLTextureUsagePixelFormatView)) {
+                    id<MTLTexture> v = [src_t newTextureViewWithPixelFormat:fmt];
+                    if (v) {
+                        if (!cb_retain) cb_retain = [NSMutableArray new];
+                        [cb_retain addObject:v];
+                        src_v = v;
+                    } else {
+                        fmt = src_t.pixelFormat;
+                    }
+                } else {
+                    fmt = src_t.pixelFormat;
+                }
+                id<MTLTexture> tmp_t = nil;
+                id<MTLTexture> target_dst = dst_t;
+                NSUInteger target_lvl = dlvl, target_slc = dslc;
+                int direct_ok = ((dst_t.usage & MTLTextureUsageRenderTarget) != 0) && (sw == dw && sh == dh);
+                if (direct_ok && dst_t.pixelFormat != fmt) {
+                    if (dst_t.usage & MTLTextureUsagePixelFormatView) {
+                        id<MTLTexture> v = [dst_t newTextureViewWithPixelFormat:fmt];
+                        if (v) {
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            [cb_retain addObject:v];
+                            target_dst = v;
+                        } else {
+                            direct_ok = 0;
+                        }
+                    } else {
+                        direct_ok = 0;
+                    }
+                }
+                if (!direct_ok) {
+                    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                                  width:sw height:sh mipmapped:NO];
+                    td.storageMode = MTLStorageModePrivate;
+                    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                    tmp_t = [device newTextureWithDescriptor:td];
+                    if (!tmp_t) break;
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    [cb_retain addObject:tmp_t];
+                    target_dst = tmp_t;
+                    target_lvl = 0;
+                    target_slc = 0;
+                }
+                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                if (o[5] & 1) {
+                    rpd.depthAttachment.texture = src_v;
+                    rpd.depthAttachment.level = slvl;
+                    rpd.depthAttachment.slice = sslc;
+                    rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+                    rpd.depthAttachment.resolveTexture = target_dst;
+                    rpd.depthAttachment.resolveLevel = target_lvl;
+                    rpd.depthAttachment.resolveSlice = target_slc;
+                    rpd.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+                    rpd.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+                } else {
+                    rpd.colorAttachments[0].texture = src_v;
+                    rpd.colorAttachments[0].level = slvl;
+                    rpd.colorAttachments[0].slice = sslc;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                    rpd.colorAttachments[0].resolveTexture = target_dst;
+                    rpd.colorAttachments[0].resolveLevel = target_lvl;
+                    rpd.colorAttachments[0].resolveSlice = target_slc;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+                }
+                if (gprof_sb && gprof_nsamp + 4 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) {
+                    rpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
+                    rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
+                    rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)(gprof_nsamp + 1);
+                    rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = (NSUInteger)(gprof_nsamp + 2);
+                    rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = (NSUInteger)(gprof_nsamp + 3);
+                    gprof_recs[gprof_rc++] = (struct gprof_rec){
+                        .kind = 1, .flags = (uint16_t)(o[5] & 1),
+                        .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1),
+                        .s2 = (uint16_t)(gprof_nsamp + 2), .s3 = (uint16_t)(gprof_nsamp + 3),
+                        .rw = (uint16_t)sw, .rh = (uint16_t)sh,
+                    };
+                    gprof_nsamp += 4;
+                }
+                id<MTLRenderCommandEncoder> renc = [commands renderCommandEncoderWithDescriptor:rpd];
+                if (!renc) { ok = 0; break; }
+                [renc waitForFence:fence beforeStages:ALL_RENDER];
+                if (rfence_armed) [renc waitForFence:rfence beforeStages:ALL_RENDER];
+                [renc updateFence:fence afterStages:ALL_RENDER];
+                [renc endEncoding];
+                rfence_armed = 0;
+                render_barrier_pending = 0;
+                st_renc++;
+                cb_encoded = 1;
+                if (tmp_t) {
+                    NSUInteger cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
+                    BLIT
+                    [blit copyFromTexture:tmp_t sourceSlice:0 sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
+                                toTexture:dst_t destinationSlice:dslc destinationLevel:dlvl
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    GPROF_TAG(2);
                 }
                 break;
             }

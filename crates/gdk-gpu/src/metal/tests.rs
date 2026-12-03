@@ -1142,6 +1142,7 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     }
 }
 
+
 #[test]
 fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
     let Some(m) = bridge("temporal_upscale_after_render_pass_with_depth32_stencil8") else { return };
@@ -1218,6 +1219,118 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
         assert!((center[c] - want[c]).abs() < 0.08, "center={center:?} want={want:?}");
     }
     for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+        m.release(h);
+    }
+}
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param {
+            kind: ParamKind::Constants { dwords: 4 },
+            register: 0,
+            space: 0,
+            visibility: Visibility::Pixel,
+        }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 4, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("msaa pipeline: {e}"),
+    };
+    // 4x MSAA private render target (MTLTextureType2DMultisample = 4).
+    let msaa = m
+        .texture(TextureArgs {
+            kind: 4,
+            format: RGBA8_UNORM,
+            width: 32,
+            height: 32,
+            layers: 1,
+            levels: 1,
+            samples: 4,
+            usage: 1 | 4,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("4x MSAA texture");
+    // Case A: direct RenderTarget resolve destination.
+    let dst_rt = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: RGBA8_UNORM,
+            width: 32,
+            height: 32,
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage: 1 | 4,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("direct resolve dst");
+    // Case B: non-RenderTarget resolve destination (tests temp RT + blit fallback).
+    let dst_srv = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: RGBA8_UNORM,
+            width: 32,
+            height: 32,
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage: 1,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("non-RT resolve dst");
+    let out_a = Memory::new(1 << 16);
+    let out_b = Memory::new(1 << 16);
+    let wa = m.wrap(out_a.at, out_a.len).unwrap();
+    let wb = m.wrap(out_b.at, out_b.len).unwrap();
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let att = stream::Attachment { texture: msaa.handle, load: 1, ..Default::default() };
+    s.pass(&[(att, [0.0; 4])], None, None, (32, 32), 4, 1);
+    s.render_pipeline(pipeline.handle, 0);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.viewports(&[[0.0, 0.0, 32.0, 32.0, 0.0, 1.0]]);
+    s.scissors(&[[0, 0, 32, 32]]);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    s.draw(3, 0, 3, 1, 0);
+    s.end_pass();
+    s.barrier();
+    s.resolve(msaa.handle, 0, 0, dst_rt.handle, 0, 0, RGBA8_UNORM, false);
+    s.resolve(msaa.handle, 0, 0, dst_srv.handle, 0, 0, RGBA8_UNORM, false);
+    s.barrier();
+    s.download(dst_rt.handle, 0, 0, [0; 3], [32, 32, 1], wa.handle, 0, 256, 256 * 32);
+    s.download(dst_srv.handle, 0, 0, [0; 3], [32, 32, 1], wb.handle, 0, 256, 256 * 32);
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
+    assert_eq!(m.errors(), 0, "MSAA resolve caused a Metal error");
+    for (label, mem) in [("direct RT", &out_a), ("non-RT fallback", &out_b)] {
+        let px = &mem.bytes()[0..4];
+        assert!(
+            px[0].abs_diff(64) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(191) <= 1 && px[3] == 255,
+            "{label} resolved pixel mismatch: {px:?}"
+        );
+    }
+    for h in [wa.handle, wb.handle, msaa.handle, dst_rt.handle, dst_srv.handle, pipeline.handle] {
         m.release(h);
     }
 }

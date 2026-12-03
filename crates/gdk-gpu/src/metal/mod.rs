@@ -504,6 +504,8 @@ impl Metal {
                 wrapped_mib = bytes >> 20,
                 wraps,
                 pipelines = ?crate::pipeline::metal::made(),
+                refused = ?crate::pipeline::metal::refused(),
+                dropped = ?crate::list::metal::dropped(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 "metal frame summary"

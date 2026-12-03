@@ -1,4 +1,5 @@
-//! Translate the title's SSE4a `insertq` instructions before it starts.
+//! Translates the title's SSE4a `insertq` instructions where they first
+//! trap.
 //!
 //! Console CPUs are Zen 2, which has SSE4a; Rosetta does not, so each
 //! `insertq` traps and the crash handler's `sse4a` does its job: an
@@ -7,9 +8,10 @@
 //!
 //! `insertq xmm1, xmm2, imm8 (length), imm8 (index)` (`f2 [rex] 0f 78 /r ib
 //! ib`, register operands only) puts the low `length` bits of `xmm2` at bit
-//! `index` of `xmm1`'s low quadword (a length of 0 means 64). Each site
-//! becomes a jump to code beside the image that does the same with SSE2,
-//! with a scratch register saved on the stack and two masks:
+//! `index` of `xmm1`'s low quadword (a length of 0 means 64). A site that
+//! traps becomes a jump (see [`crate::rewrite`]) to code beside it that does
+//! the same with SSE2, with a scratch register saved on the stack and two
+//! masks:
 //!
 //! ```text
 //! lea    rsp, [rsp - 16]          ; no flags change
@@ -26,20 +28,22 @@
 //!
 //! The high quadword of `xmm1` is left as it was, as the handler does (the
 //! instruction leaves it undefined).
-use gdk_pe::{ImageInfo, layout::section_flags::MEM_EXECUTE};
+use std::sync::Mutex;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree, VirtualProtect};
+use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Room for each site's two masks (32 bytes, 16-byte aligned) and code.
 const SLOT: usize = 128;
 const MASKS: usize = 32;
+/// Translations are made in pools of this many bytes.
+const POOL: usize = 0x1_0000;
 
 /// An `insertq` with immediates: its length in bytes, the destination and
 /// source registers, and its length and index fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Insertq {
-    len: usize,
+pub(crate) struct Insertq {
+    pub(crate) len: usize,
     dst: u8,
     src: u8,
     bits: u8,
@@ -47,7 +51,7 @@ struct Insertq {
 }
 
 /// The `insertq` that starts `code`, if one does.
-fn decode(code: &[u8]) -> Option<Insertq> {
+pub(crate) fn decode(code: &[u8]) -> Option<Insertq> {
     let (rex, at) = match *code.get(1)? {
         b @ 0x40..=0x4f => (b, 2),
         _ => (0, 1),
@@ -119,64 +123,41 @@ fn emit(i: Insertq, slot: u64, resume: u64) -> Option<Vec<u8>> {
     (code.len() <= SLOT).then_some(code)
 }
 
-/// Translates the `insertq` at each of `sites` (RVAs) in the image at
-/// `base`; how many were.
-pub fn translate_insertq(base: usize, info: &ImageInfo, sites: &[u32]) -> usize {
-    let checked: Vec<_> = sites
-        .iter()
-        .copied()
-        .filter(|&rva| {
-            info.sections.iter().any(|s| {
-                s.characteristics & MEM_EXECUTE != 0
-                    && rva
-                        .checked_sub(s.rva)
-                        .is_some_and(|offset| offset as u64 + 7 <= u64::from(s.virtual_size.min(s.file_size)))
-            })
-        })
-        .collect();
-    // SAFETY: the loader supplies its own mapped image before any title thread runs.
-    unsafe { install(base, info.size_of_image as usize, &checked) }
-}
+/// Pools of translations: where each starts and the bytes it has used.
+static POOLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-unsafe fn install(base: usize, image_size: usize, sites: &[u32]) -> usize {
-    if sites.is_empty() {
-        return 0;
-    }
-    let Some(bytes) = sites.len().checked_mul(SLOT) else { return 0 };
-    let Ok(pool) = crate::tls::near_image(base, image_size, bytes) else { return 0 };
-    let mut pending = Vec::new();
-    for (index, &rva) in sites.iter().enumerate() {
-        let site = base + rva as usize;
-        // SAFETY: the caller checked that 7 bytes from the site are in the image.
-        let original = unsafe { (site as *const [u8; 7]).read() };
-        let Some(i) = decode(&original) else { continue };
-        let slot = pool as usize + index * SLOT;
-        let Some(code) = emit(i, slot as u64, (site + i.len) as u64) else { continue };
-        let Some(branch) = crate::masked::jump(site as u64, i.len, (slot + MASKS) as u64) else { continue };
-        // SAFETY: this slot is ours, writable, and has room for the code.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), slot as *mut u8, code.len()) };
-        pending.push((rva, original[..i.len].to_vec(), branch));
-    }
-    let mut protection = 0;
-    // SAFETY: change and flush all new code before publishing a branch to it.
-    let ready = !pending.is_empty()
-        && unsafe {
-            VirtualProtect(pool.cast(), bytes, PAGE_EXECUTE_READ, &mut protection) != 0
-                && FlushInstructionCache(GetCurrentProcess(), pool.cast(), bytes) != 0
-        };
-    let patched = if ready {
-        pending
-            .iter()
-            .filter(|(rva, original, branch)| crate::patch_code(base as u64, *rva, original, branch))
-            .count()
-    } else {
-        0
+/// Translates `i`, the `insertq` at `site`, into code within a jump's reach
+/// of it; where that code starts.
+pub(crate) fn translate(site: usize, i: Insertq) -> Option<u64> {
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let room = |&(start, used): &(usize, usize)| start.abs_diff(site) < (1 << 31) - POOL && used + SLOT <= POOL;
+    let index = match pools.iter().position(room) {
+        Some(index) => index,
+        None => {
+            let start = crate::tls::near_image(site & !(POOL - 1), POOL, POOL).ok()?;
+            // SAFETY: our fresh pool; executable before any jump to it.
+            if unsafe { VirtualProtect(start.cast(), POOL, PAGE_EXECUTE_READ, &mut 0) } == 0 {
+                return None;
+            }
+            pools.push((start as usize, 0));
+            pools.len() - 1
+        }
     };
-    if patched == 0 {
-        // SAFETY: no title instruction references this allocation.
-        unsafe { VirtualFree(pool.cast(), 0, MEM_RELEASE) };
+    let (start, used) = &mut pools[index];
+    let slot = *start + *used;
+    let code = emit(i, slot as u64, (site + i.len) as u64)?;
+    // SAFETY: a slot of our pool no code jumps to yet; other slots stay
+    // executable while it is written.
+    unsafe {
+        if VirtualProtect(slot as *const _, SLOT, PAGE_EXECUTE_READWRITE, &mut 0) == 0 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), slot as *mut u8, code.len());
+        VirtualProtect(slot as *const _, SLOT, PAGE_EXECUTE_READ, &mut 0);
+        FlushInstructionCache(GetCurrentProcess(), slot as *const _, SLOT);
     }
-    patched
+    *used += SLOT;
+    Some((slot + MASKS) as u64)
 }
 
 #[cfg(test)]
@@ -274,9 +255,21 @@ mod tests {
                 std::ptr::copy_nonoverlapping(padded.as_ptr(), page.cast(), padded.len());
                 let mut old = 0;
                 assert_ne!(VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &mut old), 0);
-                assert_eq!(install(page as usize, 4096, &[rva]), 1);
                 let execute: extern "system" fn(&[u64; 2], &mut [u64; 2], &mut [u64; 2], &mut u64) =
                     std::mem::transmute(page);
+                // Without SSE4a the first run traps, and the site is
+                // translated where it trapped; with it, as if it had.
+                crate::crash::report_crashes();
+                execute(&[0; 2], &mut [0; 2], &mut [0; 2], &mut 0);
+                let address = page as usize + rva as usize;
+                let branch = page.cast::<u8>().add(rva as usize);
+                if branch.read() != 0xe9 {
+                    crate::rewrite::rewrite(address, &padded[rva as usize..][..site.len], "insertq", || {
+                        let to = translate(address, site)?;
+                        Some((crate::masked::jump(address as u64, 5, to)?, crate::rewrite::Effect::Jump(to)))
+                    });
+                }
+                assert_eq!(branch.read(), 0xe9);
                 for (d, s) in [
                     ([0x1111_2222_3333_4444, 0x5555_6666_7777_8888], [0xaaaa_bbbb_cccc_dddd, 0xeeee_ffff_0000_1234]),
                     ([u64::MAX, u64::MAX], [0, 0]),
@@ -294,11 +287,7 @@ mod tests {
                     // CF from stc, ZF and PF from xor.
                     assert_eq!(flags & 0x45, 0x45);
                 }
-                let branch = page.cast::<u8>().add(rva as usize);
-                let displacement = branch.add(1).cast::<i32>().read_unaligned() as isize;
-                let code = branch.add(5).wrapping_offset(displacement).sub(MASKS);
-                assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
-                assert_ne!(VirtualFree(code.cast(), 0, MEM_RELEASE), 0);
+                assert_eq!(crate::rewrite::hits(address), Some(0), "the translated site still traps");
             }
         }
     }

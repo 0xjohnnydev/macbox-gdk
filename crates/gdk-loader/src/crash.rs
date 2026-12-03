@@ -395,8 +395,12 @@ const FATAL: [i32; 6] = [
 /// around them works with mwaitx as a yield; `rdpru` (`0f 01 fd`) reads
 /// MPERF (`ecx` 0) or APERF (1), cycles at the nominal and the actual
 /// frequency, and gets the time-stamp counter for both: a core that never
-/// changes frequency.
+/// changes frequency. Each site but `clzero` and `clwb` loops is then
+/// rewritten to run natively (see [`crate::rewrite`]): `monitorx` as a NOP,
+/// `mwaitx` as `pause`, `rdpru` as `rdtsc`, `clwb` as a jump over it and
+/// `insertq` as a jump to its translation (see [`crate::insertq`]).
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
+    use crate::rewrite::{Effect, rewrite};
     // SAFETY: the system passes valid exception pointers; the faulting
     // instruction's bytes are readable, as the CPU just fetched them.
     unsafe {
@@ -405,18 +409,23 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
+        if crate::rewrite::trapped(context) {
+            return true;
+        }
+        let at = context.Rip as usize;
         let code = context.Rip as *const u8;
         match code.cast::<[u8; 3]>().read_unaligned() {
             [0x0f, 0x01, 0xfc] => return clzero(context),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
-            [0x0f, 0x01, 0xfd] => {
-                // Flags are left as they are: a Zen 3 changes none, for
-                // known counters or not (measured in user mode).
-                let known = context.Rcx as u32 <= 1;
-                let cycles = if known { std::arch::x86_64::_rdtsc() } else { 0 };
-                context.Rax = cycles & 0xffff_ffff;
-                context.Rdx = cycles >> 32;
+            old @ [0x0f, 0x01, 0xfa] => {
+                rewrite(at, &old, "monitorx", || Some((vec![0x0f, 0x1f, 0x00], Effect::Skip(3))));
+            }
+            old @ [0x0f, 0x01, 0xfb] => {
+                std::thread::yield_now();
+                rewrite(at, &old, "mwaitx", || Some((vec![0xf3, 0x90, 0x90], Effect::Skip(3))));
+            }
+            old @ [0x0f, 0x01, 0xfd] => {
+                read_counter(context);
+                rewrite(at, &old, "rdpru", || Some((vec![0x0f, 0x31, 0x90], Effect::Counter)));
             }
             _ => {
                 // Only bytes inside the faulting instruction's page are read: the next page may
@@ -440,18 +449,39 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
+                    rewrite(at, &bytes[..len], "clwb", || {
+                        Some((vec![0xeb, len as u8 - 2], Effect::Skip(len as u8)))
+                    });
                     return true;
                 }
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
+                if let Some(i) = crate::insertq::decode(&bytes[..n]) {
+                    rewrite(at, &bytes[..i.len], "insertq", || {
+                        let to = crate::insertq::translate(at, i)?;
+                        Some((crate::masked::jump(at as u64, 5, to)?, Effect::Jump(to)))
+                    });
+                }
                 return true;
             }
         }
         context.Rip += 3;
     }
     true
+}
+
+/// `rdpru` (`0f 01 fd`) on `context`: the time-stamp counter for MPERF
+/// (`ecx` 0) and APERF (1), 0 for others, in `edx:eax`. Flags are left as
+/// they are: a Zen 3 changes none, for known counters or not (measured in
+/// user mode).
+pub(crate) fn read_counter(context: &mut CONTEXT) {
+    let known = context.Rcx as u32 <= 1;
+    // SAFETY: rdtsc is on every x86-64 CPU.
+    let cycles = if known { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 };
+    context.Rax = cycles & 0xffff_ffff;
+    context.Rdx = cycles >> 32;
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before

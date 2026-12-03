@@ -46,7 +46,7 @@ pub use clzero::{host_supports_clzero, translate_clear_loops, translate_clear_lo
 #[cfg(windows)]
 mod insertq;
 #[cfg(windows)]
-pub use insertq::translate_insertq;
+mod rewrite;
 #[cfg(windows)]
 mod windows;
 

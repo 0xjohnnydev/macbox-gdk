@@ -22,23 +22,27 @@ check the original timer counts on an unpatched CrossOver 26.3.0 runtime.
 `tools/macos/run.sh` defaults to `MACBOX_GPU=metal` across unified-memory Apple Silicon Macs, selecting `MACBOX_FIDELITYFX_METALFX=spatial` on Macs under 20 GiB to reduce working-set usage (set `MACBOX_GPU=d3d12` explicitly for D3DMetal, which enables conservative host-texture eviction defaults on machines under 20 GiB). The launcher builds `target/metal` automatically when the native backend is selected, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:
 
 ```bash
-# Interactive native macOS launcher UI (hardware probe, engine & preset selector)
+# Interactive native macOS Control Center UI (live CPU/GPU/thermal/RAM/display telemetry & presets)
 tools/macos/run.sh --ui
 
-# Native Apple Silicon GPU / MetalFX / D3DMetal diagnostics
+# Native Apple Silicon GPU / thermal / MetalFX / D3DMetal / Wine signature diagnostics
 tools/macos/run.sh --doctor
+tools/macos/run.sh --doctor --json
 
 # Default (Series S profile, native Metal + MetalFX)
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 
-# Smooth preset for < 20 GiB Apple Silicon Macs (720p + spatial MetalFX 1.5x + mip cap + FG)
-tools/macos/run.sh --preset smooth --clean-wine run --execute /path/to/your/gdk-title/your_title.exe
+# Smooth preset for < 20 GiB Apple Silicon Macs (720p + spatial MetalFX 1.5x + mip cap + FP16 + FG + sleep prevention)
+tools/macos/run.sh --preset smooth --caffeinate --warm-cache --clean-wine run --execute /path/to/your/gdk-title/your_title.exe
+
+# Low-thermal fanless preset (30 Hz cap, spatial 1.5x, FG off)
+tools/macos/run.sh --preset thermal --caffeinate run --execute /path/to/your/gdk-title/your_title.exe
 
 # Apple Game Porting Toolkit (D3DMetal) backend with HUD enabled
 tools/macos/run.sh --backend gptk --hud on run --execute /path/to/your/gdk-title/your_title.exe
 
 # Series X profile
-tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
+tools/macos/run.sh --console-profile series-x run --execute /path/to/your/gdk-title/your_title.exe
 ```
 
 To rebuild the native Metal bridge manually:

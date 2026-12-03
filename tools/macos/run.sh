@@ -2,31 +2,21 @@
 # Builds MacBox for Windows + native Apple Silicon macOS tools and launches
 # under CrossOver Wine + Apple Metal / D3DMetal (Game Porting Toolkit).
 #
-# Launcher Upgrades:
-#   - Auto-detects host Apple Silicon hardware (CPU P/E cores, Metal GPU family,
-#     unified memory, MetalFX, D3DMetal version) via native arm64 macbox-launcher.
-#   - Interactive Cocoa launcher UI (`--ui` or invoked with 0 arguments).
-#   - Hardware diagnostics (`--doctor`) and unified-memory runtime presets
-#     (`--preset smooth|balanced|quality`).
-#   - Dual graphics engine switch: `--backend metal` (native Metal + MetalFX
-#     + Frame Interpolation) or `--backend gptk|d3d12` (Apple D3DMetal).
-#   - Sub-second fast launch skips Cargo rebuilds when gdk-run.exe is current.
+# Apple Silicon Command Center & Runtime Controls:
+#   - Auto-detects host Apple Silicon hardware (CPU P/E cores, Metal GPU cores,
+#     unified memory, thermal state, Low Power Mode, Retina display & Hz,
+#     MetalFX, Wine signature, D3DMetal version, cache size) via arm64 macbox-launcher.
+#   - Resizable AppKit Control Center UI (`--ui` or invoked with 0 arguments).
+#   - Hardware diagnostics (`--doctor`, `--doctor --json`) and Apple Silicon
+#     presets (`--preset smooth|balanced|quality|thermal`).
+#   - Fine-grained overrides (`--backend`, `--console`, `--fg`, `--upscale`,
+#     `--scale`, `--sharpness`, `--hz`, `--res`, `--retina`, `--mip-cap`,
+#     `--f16`, `--vsync`, `--hud`, `--caffeinate`, `--warm-cache`, `--clean-wine`,
+#     `--fast`, `--stats`).
 #
 # Usage:
-#   tools/macos/run.sh [--ui | --doctor]
+#   tools/macos/run.sh [--ui | --doctor [--json]]
 #   tools/macos/run.sh [options] run --execute /path/to/your/title.exe
-#
-# Options:
-#   --backend metal|gptk|d3d12   Select GPU backend (default: metal under 20 GiB)
-#   --preset smooth|balanced|quality
-#                                Apply memory-conscious runtime preset
-#   --fg on|off                  Toggle MetalFX Frame Interpolation (MACBOX_METALFX_FG)
-#   --upscale spatial|temporal|bilinear
-#                                Select MetalFX upscaler mode
-#   --hud on|off                 Toggle Metal/D3DMetal FPS & memory HUD overlay
-#   --clean-wine                 Stop stale wineserver before launch to free RAM
-#   --fast                       Skip Cargo source-freshness build check
-#   --stats 1|2|3                Enable Metal GPU/memory stats telemetry
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -57,6 +47,11 @@ export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix}"
 mkdir -p "$WINEPREFIX"
 export MACBOX_WINE_LIB="$WINE_LIB"
 
+target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+GDK_BIN="$target_dir/$TARGET/release/gdk-run.exe"
+export MACBOX_BRIDGE_SO="$ROOT/target/metal/x86_64-unix/macbox_metal.so"
+export MACBOX_GDK_BIN_HOST="$GDK_BIN"
+
 # Build the native Apple Silicon arm64 launcher if missing or updated.
 LAUNCHER="$ROOT/target/macbox-launcher"
 if [ ! -x "$LAUNCHER" ] || [ tools/macos/macbox-launcher.sh -nt "$LAUNCHER" ]; then
@@ -66,17 +61,29 @@ fi
 # Parse launcher flags anywhere before `--`, preserving gdk-run positional args.
 UI_MODE=0
 DOCTOR_MODE=0
+DOCTOR_JSON=0
 CLEAN_WINE="${MACBOX_CLEAN_WINE:-0}"
 FAST_SKIP="${MACBOX_FAST_SKIP_BUILD:-0}"
+WARM_CACHE="${MACBOX_WARM_CACHE:-0}"
+KEEP_AWAKE="${MACBOX_CAFFEINATE:-0}"
 PRESET="${MACBOX_PRESET:-}"
+CONSOLE_PROFILE="${MACBOX_CONSOLE_PROFILE:-}"
 if [ "$#" -eq 0 ]; then
     UI_MODE=1
 fi
 
 set_fwd() {
-    # Store arguments safely in positional list at the end via a newline-delimited helper.
     FWD_COUNT=$((FWD_COUNT + 1))
     eval "FWD_ARG_${FWD_COUNT}=\$1"
+}
+set_toggle_env() {
+    var="$1"; val="$2"; opt="$3"
+    case "$val" in
+        on|1|true) export "$var=1" ;;
+        off|0|false) export "$var=0" ;;
+        auto) unset "$var" ;;
+        *) echo "unknown $opt '$val' (expected on, off, or auto)" >&2; exit 2 ;;
+    esac
 }
 FWD_COUNT=0
 PAST_DD=0
@@ -98,11 +105,23 @@ while [ "$#" -gt 0 ]; do
         --doctor)
             DOCTOR_MODE=1
             ;;
+        --json)
+            DOCTOR_JSON=1
+            ;;
         --clean-wine)
             CLEAN_WINE=1
             ;;
         --fast)
             FAST_SKIP=1
+            ;;
+        --warm-cache)
+            WARM_CACHE=1
+            ;;
+        --caffeinate)
+            KEEP_AWAKE=1
+            ;;
+        --no-caffeinate)
+            KEEP_AWAKE=0
             ;;
         --backend)
             [ "$#" -gt 0 ] || { echo "--backend requires metal|gptk|d3d12" >&2; exit 2; }
@@ -122,29 +141,28 @@ while [ "$#" -gt 0 ]; do
             esac
             ;;
         --preset)
-            [ "$#" -gt 0 ] || { echo "--preset requires smooth|balanced|quality" >&2; exit 2; }
+            [ "$#" -gt 0 ] || { echo "--preset requires smooth|balanced|quality|thermal" >&2; exit 2; }
             PRESET="$1"
             shift
             ;;
         --preset=*)
             PRESET="${arg#*=}"
             ;;
+        --console-profile)
+            [ "$#" -gt 0 ] || { echo "--console-profile requires series-s|series-x" >&2; exit 2; }
+            CONSOLE_PROFILE="$1"
+            shift
+            ;;
+        --console-profile=*)
+            CONSOLE_PROFILE="${arg#*=}"
+            ;;
         --fg)
             [ "$#" -gt 0 ] || { echo "--fg requires on|off" >&2; exit 2; }
-            case "$1" in
-                on|1|true) export MACBOX_METALFX_FG=1 ;;
-                off|0|false) export MACBOX_METALFX_FG=0 ;;
-                *) echo "unknown --fg '$1' (expected on or off)" >&2; exit 2 ;;
-            esac
+            set_toggle_env MACBOX_METALFX_FG "$1" "--fg"
             shift
             ;;
         --fg=*)
-            val="${arg#*=}"
-            case "$val" in
-                on|1|true) export MACBOX_METALFX_FG=1 ;;
-                off|0|false) export MACBOX_METALFX_FG=0 ;;
-                *) echo "unknown --fg '$val' (expected on or off)" >&2; exit 2 ;;
-            esac
+            set_toggle_env MACBOX_METALFX_FG "${arg#*=}" "--fg"
             ;;
         --upscale)
             [ "$#" -gt 0 ] || { echo "--upscale requires spatial|temporal|bilinear" >&2; exit 2; }
@@ -154,11 +172,77 @@ while [ "$#" -gt 0 ]; do
         --upscale=*)
             export MACBOX_FIDELITYFX_METALFX="${arg#*=}"
             ;;
+        --scale)
+            [ "$#" -gt 0 ] || { echo "--scale requires 1.0..3.0" >&2; exit 2; }
+            export MACBOX_FIDELITYFX_SCALE="$1"
+            shift
+            ;;
+        --scale=*)
+            export MACBOX_FIDELITYFX_SCALE="${arg#*=}"
+            ;;
+        --sharpness)
+            [ "$#" -gt 0 ] || { echo "--sharpness requires 0.0..1.0" >&2; exit 2; }
+            export MACBOX_METALFX_SHARPNESS="$1"
+            shift
+            ;;
+        --sharpness=*)
+            export MACBOX_METALFX_SHARPNESS="${arg#*=}"
+            ;;
+        --hz)
+            [ "$#" -gt 0 ] || { echo "--hz requires auto|<hz>" >&2; exit 2; }
+            if [ "$1" = auto ]; then unset MACBOX_FRAME_HZ; else export MACBOX_FRAME_HZ="$1"; fi
+            shift
+            ;;
+        --hz=*)
+            val="${arg#*=}"
+            if [ "$val" = auto ]; then unset MACBOX_FRAME_HZ; else export MACBOX_FRAME_HZ="$val"; fi
+            ;;
+        --res)
+            [ "$#" -gt 0 ] || { echo "--res requires auto|<WxH>" >&2; exit 2; }
+            if [ "$1" = auto ]; then unset MACBOX_WINDOW_MAX; else export MACBOX_WINDOW_MAX="$1"; fi
+            shift
+            ;;
+        --res=*)
+            val="${arg#*=}"
+            if [ "$val" = auto ]; then unset MACBOX_WINDOW_MAX; else export MACBOX_WINDOW_MAX="$val"; fi
+            ;;
+        --retina)
+            [ "$#" -gt 0 ] || { echo "--retina requires on|off" >&2; exit 2; }
+            set_toggle_env MACBOX_METAL_RETINA "$1" "--retina"
+            shift
+            ;;
+        --retina=*)
+            set_toggle_env MACBOX_METAL_RETINA "${arg#*=}" "--retina"
+            ;;
+        --mip-cap)
+            [ "$#" -gt 0 ] || { echo "--mip-cap requires auto|on|off" >&2; exit 2; }
+            set_toggle_env MACBOX_METAL_MIP_CAP "$1" "--mip-cap"
+            shift
+            ;;
+        --mip-cap=*)
+            set_toggle_env MACBOX_METAL_MIP_CAP "${arg#*=}" "--mip-cap"
+            ;;
+        --f16)
+            [ "$#" -gt 0 ] || { echo "--f16 requires on|off" >&2; exit 2; }
+            set_toggle_env MACBOX_F16_HOST "$1" "--f16"
+            shift
+            ;;
+        --f16=*)
+            set_toggle_env MACBOX_F16_HOST "${arg#*=}" "--f16"
+            ;;
+        --vsync)
+            [ "$#" -gt 0 ] || { echo "--vsync requires auto|on|off" >&2; exit 2; }
+            set_toggle_env MACBOX_METAL_VSYNC "$1" "--vsync"
+            shift
+            ;;
+        --vsync=*)
+            set_toggle_env MACBOX_METAL_VSYNC "${arg#*=}" "--vsync"
+            ;;
         --hud)
             [ "$#" -gt 0 ] || { echo "--hud requires on|off" >&2; exit 2; }
             case "$1" in
-                on|1|true) export MACBOX_METAL_HUD=1 MACBOX_METAL_FPS_OVERLAY=1 MTL_HUD_ENABLED=1 ;;
-                off|0|false) export MACBOX_METAL_HUD=0 MACBOX_METAL_FPS_OVERLAY=0 MTL_HUD_ENABLED=0 ;;
+                on|1|true) export MACBOX_METAL_FPS_OVERLAY=1 MTL_HUD_ENABLED=1 ;;
+                off|0|false) export MACBOX_METAL_FPS_OVERLAY=0 MTL_HUD_ENABLED=0 ;;
                 *) echo "unknown --hud '$1' (expected on or off)" >&2; exit 2 ;;
             esac
             shift
@@ -166,8 +250,8 @@ while [ "$#" -gt 0 ]; do
         --hud=*)
             val="${arg#*=}"
             case "$val" in
-                on|1|true) export MACBOX_METAL_HUD=1 MACBOX_METAL_FPS_OVERLAY=1 MTL_HUD_ENABLED=1 ;;
-                off|0|false) export MACBOX_METAL_HUD=0 MACBOX_METAL_FPS_OVERLAY=0 MTL_HUD_ENABLED=0 ;;
+                on|1|true) export MACBOX_METAL_FPS_OVERLAY=1 MTL_HUD_ENABLED=1 ;;
+                off|0|false) export MACBOX_METAL_FPS_OVERLAY=0 MTL_HUD_ENABLED=0 ;;
                 *) echo "unknown --hud '$val' (expected on or off)" >&2; exit 2 ;;
             esac
             ;;
@@ -186,6 +270,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$DOCTOR_MODE" -eq 1 ]; then
+    if [ "$DOCTOR_JSON" -eq 1 ]; then
+        exec "$LAUNCHER" --doctor --json
+    fi
     exec "$LAUNCHER" --doctor
 fi
 
@@ -196,16 +283,29 @@ if [ "$UI_MODE" -eq 1 ]; then
         case "$line" in
             exe=*) ui_exe="${line#exe=}" ;;
             backend=*) export MACBOX_GPU="${line#backend=}" ;;
-            preset=*) PRESET="${line#preset=}" ;;
+            console=*) CONSOLE_PROFILE="${line#console=}" ;;
+            upscale=*) export MACBOX_FIDELITYFX_METALFX="${line#upscale=}" ;;
+            scale=*) export MACBOX_FIDELITYFX_SCALE="${line#scale=}" ;;
+            hz=auto) unset MACBOX_FRAME_HZ ;;
+            hz=*) export MACBOX_FRAME_HZ="${line#hz=}" ;;
+            res=auto) unset MACBOX_WINDOW_MAX ;;
+            res=*) export MACBOX_WINDOW_MAX="${line#res=}" ;;
+            sharpness=*) export MACBOX_METALFX_SHARPNESS="${line#sharpness=}" ;;
             fg=*) export MACBOX_METALFX_FG="${line#fg=}" ;;
-            hud=1) export MACBOX_METAL_HUD=1 MACBOX_METAL_FPS_OVERLAY=1 MTL_HUD_ENABLED=1 ;;
-            hud=0) export MACBOX_METAL_HUD=0 MACBOX_METAL_FPS_OVERLAY=0 MTL_HUD_ENABLED=0 ;;
+            mip_cap=*) export MACBOX_METAL_MIP_CAP="${line#mip_cap=}" ;;
+            retina=*) export MACBOX_METAL_RETINA="${line#retina=}" ;;
+            f16=*) export MACBOX_F16_HOST="${line#f16=}" ;;
+            awake=*) KEEP_AWAKE="${line#awake=}" ;;
+            hud=1) export MACBOX_METAL_FPS_OVERLAY=1 MTL_HUD_ENABLED=1 ;;
+            hud=0) export MACBOX_METAL_FPS_OVERLAY=0 MTL_HUD_ENABLED=0 ;;
+            warm=*) WARM_CACHE="${line#warm=}" ;;
             clean=*) CLEAN_WINE="${line#clean=}" ;;
         esac
     done <<EOF
 $ui_out
 EOF
     [ -n "$ui_exe" ] || exit 0
+    PRESET=""
     FWD_COUNT=0
     set_fwd "run"
     set_fwd "--execute"
@@ -216,7 +316,13 @@ if [ -n "$PRESET" ]; then
     preset_env="$("$LAUNCHER" --preset-env "$PRESET")" || exit $?
     while IFS= read -r kv; do
         [ -n "$kv" ] || continue
-        d "${kv%%=*}" "${kv#*=}"
+        key="${kv%%=*}"
+        val="${kv#*=}"
+        if [ "$key" = "MACBOX_CONSOLE_PROFILE" ]; then
+            [ -n "$CONSOLE_PROFILE" ] || CONSOLE_PROFILE="$val"
+        else
+            d "$key" "$val"
+        fi
     done <<EOF
 $preset_env
 EOF
@@ -325,8 +431,6 @@ for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DI
     fi
 done
 
-target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
-GDK_BIN="$target_dir/$TARGET/release/gdk-run.exe"
 NEED_BUILD=1
 if [ "${MACBOX_DIAGNOSTICS:-0}" != 1 ] && [ "${MACBOX_FORCE_BUILD:-0}" != 1 ] && [ -x "$GDK_BIN" ]; then
     if [ "$FAST_SKIP" -eq 1 ]; then
@@ -355,14 +459,56 @@ d MVK_ALLOW_METAL_FENCES 1
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
 
+# Inspect forwarded `run` args for executable path and existing `--console` flag.
+EXE_POSIX=""
+HAS_CONSOLE_ARG=0
+IS_RUN_SUBCMD=0
+expect_exe=0
+i=1
+while [ "$i" -le "$FWD_COUNT" ]; do
+    eval "arg=\$FWD_ARG_${i}"
+    i=$((i + 1))
+    [ "$arg" != "--" ] || break
+    if [ "$i" -eq 2 ] && [ "$arg" = "run" ]; then
+        IS_RUN_SUBCMD=1
+    elif [ "$expect_exe" -eq 1 ]; then
+        EXE_POSIX="$arg"
+        expect_exe=0
+    elif [ "$arg" = "--execute" ]; then
+        expect_exe=1
+    elif [ "${arg#--execute=}" != "$arg" ]; then
+        EXE_POSIX="${arg#*=}"
+    elif [ "$arg" = "--console" ] || [ "${arg#--console=}" != "$arg" ]; then
+        HAS_CONSOLE_ARG=1
+    elif [ "$IS_RUN_SUBCMD" -eq 1 ] && [ -z "$EXE_POSIX" ]; then
+        case "$arg" in
+            -*) ;;
+            *) EXE_POSIX="$arg" ;;
+        esac
+    fi
+done
+
+if [ "$WARM_CACHE" -eq 1 ] && [ "$IS_RUN_SUBCMD" -eq 1 ] && [ -n "$EXE_POSIX" ]; then
+    EXE_DIR="$(dirname "$EXE_POSIX")"
+    if [ -d "$EXE_DIR" ]; then
+        echo "macbox-launcher: pre-warming shader cache for $EXE_DIR..." >&2
+        "$LAUNCHER" --exec "$WINE" "$GDK_BIN" translate --cache "$(winpath "$EXE_DIR")" || true
+    fi
+fi
+
 # Reconstruct forwarded arguments, converting POSIX paths before `--` to Wine Z:\... paths.
 set --
 pass_raw=0
+injected_console=0
 i=1
 while [ "$i" -le "$FWD_COUNT" ]; do
     eval "arg=\$FWD_ARG_${i}"
     i=$((i + 1))
     if [ "$pass_raw" -eq 0 ] && [ "$arg" = "--" ]; then
+        if [ "$IS_RUN_SUBCMD" -eq 1 ] && [ -n "$CONSOLE_PROFILE" ] && [ "$HAS_CONSOLE_ARG" -eq 0 ] && [ "$injected_console" -eq 0 ]; then
+            set -- "$@" "--console" "$CONSOLE_PROFILE"
+            injected_console=1
+        fi
         pass_raw=1
         set -- "$@" "$arg"
     elif [ "$pass_raw" -eq 0 ]; then
@@ -371,5 +517,11 @@ while [ "$i" -le "$FWD_COUNT" ]; do
         set -- "$@" "$arg"
     fi
 done
+if [ "$IS_RUN_SUBCMD" -eq 1 ] && [ -n "$CONSOLE_PROFILE" ] && [ "$HAS_CONSOLE_ARG" -eq 0 ] && [ "$injected_console" -eq 0 ]; then
+    set -- "$@" "--console" "$CONSOLE_PROFILE"
+fi
 
+if [ "$KEEP_AWAKE" -eq 1 ] && [ -x /usr/bin/caffeinate ]; then
+    exec /usr/bin/caffeinate -di "$LAUNCHER" --exec "$WINE" "$GDK_BIN" "$@"
+fi
 exec "$LAUNCHER" --exec "$WINE" "$GDK_BIN" "$@"

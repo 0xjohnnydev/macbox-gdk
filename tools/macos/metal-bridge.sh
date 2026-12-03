@@ -1276,8 +1276,12 @@ static NTSTATUS wrap(void *p)
             b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                      deallocator:nil];
-            fprintf(stderr, "macbox_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
-                    k, WRAP_RETRIES, lifted, b ? "made" : "still refused");
+            static _Atomic u64 retry_said;
+            if (atomic_fetch_add(&retry_said, 1) < 16) {
+                fprintf(stderr, "macbox_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
+                        k, WRAP_RETRIES, lifted, b ? "made" : "still refused");
+            }
+            if (!b && lifted == 0) break;
         }
         if (!b) {
             static _Atomic u64 refused;

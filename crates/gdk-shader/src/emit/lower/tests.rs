@@ -2190,3 +2190,110 @@ fn only_the_named_constant_dword_is_the_host_frame_time() {
     // At the load's first dword too.
     assert_eq!(frame_seconds_reads(ResourceType::Cbv, 20, Some(20)).0.len(), 1);
 }
+
+/// Wave64 compute shaders split into 32-lane halves (`host_wave32`) hoist
+/// `EXEC` ballots for intra-half cross-lane ops (`ds_swizzle_b32`,
+/// `ds_bpermute_b32`, `v_permlanex16_b32`) out of divergent branches into
+/// `EXEC`'s defining block (block 0), avoiding in-branch ballots.
+#[test]
+fn wave64_halves_hoist_exec_ballots_out_of_divergent_branches() {
+    // s_mov_b64 s[2:3], exec
+    const SAVE_EXEC: u32 = 0xBE82_047E;
+    // s_mov_b64 exec, s[2:3]
+    const RESTORE_EXEC: u32 = 0xBEFE_0402;
+    // v_cmpx_lt_u32 exec, 5, v0 (narrow EXEC to lanes > 5)
+    const NARROW_EXEC: u32 = 0x7DA2_0085;
+    // s_cbranch_execz +n words
+    let execz = |n: u32| 0xBF88_0000 | n;
+
+    let cases: [(&str, &[u32]); 3] = [
+        // ds_swizzle_b32 v2, v1 offset:0x80B1 (quad xor-1 swizzle)
+        ("ds_swizzle_b32", &[0xD8D4_80B1, 0x0200_0001]),
+        // ds_bpermute_b32 v2, v3, v1 (opcode 0x0b3 -> 0xD800_0000 | 0x0b3 << 18)
+        ("ds_bpermute_b32", &[0xDACC_0000, 0x0200_0103]),
+        // v_permlanex16_b32 v2, v1, s6, s7 (opcode 0x378, FI=0, BOUND_CTRL=1)
+        ("v_permlanex16_b32", &[0xD778_1002, 0x001C_0D01]),
+    ];
+
+    for (name, op) in cases {
+        let mut words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            SAVE_EXEC,
+            NARROW_EXEC,
+            execz(op.len() as u32),
+        ];
+        words.extend_from_slice(op);
+        words.extend_from_slice(&[
+            RESTORE_EXEC,
+            0xE070_0000, // buffer_store_dword v2, off, s[8:11], 0
+            0x8002_0200,
+            S_ENDPGM,
+        ]);
+
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![root(RootType::Table, 0, 0)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: false,
+            halves_local: super::HalvesLocal::default(),
+            mac: super::Mac::default(),
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            view_marks: false,
+        })
+        .unwrap_or_else(|e| panic!("{name}: lower failed: {e}"));
+        assert!(
+            !lowered.wave_ballot_blocks.is_empty(),
+            "{name}: expected hoisted waveActiveBallot"
+        );
+        assert!(
+            lowered.wave_ballot_blocks.iter().all(|&b| b == 0),
+            "{name}: waveActiveBallot must be hoisted to entry block 0, got {:?}",
+            lowered.wave_ballot_blocks
+        );
+    }
+}

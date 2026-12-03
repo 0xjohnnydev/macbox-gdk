@@ -191,11 +191,15 @@ pub(crate) fn halves_order() -> bool {
 /// is no zero, the flush of the other operand where that constant beats every
 /// denormal, and the zero tests of a legacy multiply with a constant, of a
 /// square, or of a positive constant times a value converted from an integer.
-/// Only with `MACBOX_FAST_MATH=1`. The same results, bit for bit.
+/// On by default on native Metal (`MACBOX_GPU=metal`; override with
+/// `MACBOX_FAST_MATH=0`). The same results, bit for bit.
 pub(crate) fn fast_math() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_FAST_MATH").ok().as_deref(), false);
+        let on = setting(
+            std::env::var("MACBOX_FAST_MATH").ok().as_deref(),
+            !cfg!(test) && metal_default(),
+        );
         if on {
             tracing::info!(
                 "MACBOX_FAST_MATH=1: minimum, maximum and legacy multiply leave out the fix-ups a known operand makes unnecessary"
@@ -210,11 +214,15 @@ pub(crate) fn fast_math() -> bool {
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane
 /// halves at one group barrier, each half's ballot and its own first lane's
 /// value together, instead of two (`gdk_shader::emit::Options::halves_fast_first`).
-/// Only with `MACBOX_HALVES_FAST_FIRST=1`. The same value.
+/// On by default on native Metal (`MACBOX_GPU=metal`; override with
+/// `MACBOX_HALVES_FAST_FIRST=0`). The same value.
 pub(crate) fn fast_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_FAST_FIRST").ok().as_deref(), false);
+        let on = setting(
+            std::env::var("MACBOX_HALVES_FAST_FIRST").ok().as_deref(),
+            !cfg!(test) && metal_default(),
+        );
         if on {
             tracing::info!(
                 "MACBOX_HALVES_FAST_FIRST=1: a first-lane read under a narrowed EXEC is handed over across the halves at one barrier"
@@ -227,12 +235,16 @@ pub(crate) fn fast_first() -> bool {
 /// Whether the console's flush of 32-bit denormals is left out where the
 /// value cannot be one (`gdk_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a
-/// flushed value clamped, a converted integer, a constant. Only with
-/// `MACBOX_FAST_FLUSH=1`. The same results, bit for bit.
+/// flushed value clamped, a converted integer, a constant. On by default on
+/// native Metal (`MACBOX_GPU=metal`; override with `MACBOX_FAST_FLUSH=0`).
+/// The same results, bit for bit.
 pub(crate) fn fast_flush() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_FAST_FLUSH").ok().as_deref(), false);
+        let on = setting(
+            std::env::var("MACBOX_FAST_FLUSH").ok().as_deref(),
+            !cfg!(test) && metal_default(),
+        );
         if on {
             tracing::info!(
                 "MACBOX_FAST_FLUSH=1: values that cannot be denormals are not flushed again"
@@ -701,7 +713,11 @@ pub(crate) fn shader_clean() -> u32 {
     *PASSES.get_or_init(|| {
         let on = std::env::var("MACBOX_SHADER_CLEAN").ok();
         let passes = std::env::var("MACBOX_SHADER_CLEAN_PASSES").ok();
-        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let passes = shader_clean_passes_with_default(
+            on.as_deref(),
+            passes.as_deref(),
+            !cfg!(test) && metal_default(),
+        );
         if passes != 0 {
             tracing::info!(passes, "MACBOX_SHADER_CLEAN=1: translated modules get the clean-up passes (IR cleanup)");
         }
@@ -709,10 +725,16 @@ pub(crate) fn shader_clean() -> u32 {
     })
 }
 
-/// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
-/// first is `1`, every pass unless the second is a number.
-fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
-    if on.map(str::trim) != Some("1") {
+/// [`shader_clean`]'s passes from the two variables; `None` follows `default_on`
+/// (on for native Metal), `0` turns it off, `1` turns on every pass unless the
+/// second variable names a bitmask.
+fn shader_clean_passes_with_default(on: Option<&str>, passes: Option<&str>, default_on: bool) -> u32 {
+    let enabled = match on.map(str::trim) {
+        None => default_on,
+        Some("1") => true,
+        _ => false,
+    };
+    if !enabled {
         return 0;
     }
     let all = gdk_shader::emit::clean::ALL;
@@ -724,8 +746,13 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
 }
 
 #[cfg(test)]
+fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
+    shader_clean_passes_with_default(on, passes, false)
+}
+
+#[cfg(test)]
 mod shader_clean_tests {
-    use super::shader_clean_passes;
+    use super::{shader_clean_passes, shader_clean_passes_with_default};
 
     #[test]
     fn the_clean_up_switch_is_off_or_names_its_passes() {
@@ -739,6 +766,9 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
         assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
+        assert_eq!(shader_clean_passes_with_default(None, None, true), all);
+        assert_eq!(shader_clean_passes_with_default(None, Some("6"), true), 6);
+        assert_eq!(shader_clean_passes_with_default(Some("0"), None, true), 0);
     }
 }
 
@@ -831,9 +861,10 @@ fn f16_host_linked_match(
 fn f16_host_rule() -> &'static (bool, Vec<String>, Vec<String>) {
     static RULE: OnceLock<(bool, Vec<String>, Vec<String>)> = OnceLock::new();
     RULE.get_or_init(|| {
-        let rule = parse_f16_host(
+        let rule = parse_f16_host_with_default(
             std::env::var("MACBOX_F16_HOST").ok().as_deref(),
             std::env::var("MACBOX_F16_HOST_DENY").ok().as_deref(),
+            !cfg!(test) && metal_default(),
         );
         if rule.0 {
             if rule.2.is_empty() {
@@ -867,10 +898,19 @@ fn parse_hash_list(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn parse_f16_host(value: Option<&str>, deny: Option<&str>) -> (bool, Vec<String>, Vec<String>) {
+fn parse_f16_host_with_default(
+    value: Option<&str>,
+    deny: Option<&str>,
+    default_on: bool,
+) -> (bool, Vec<String>, Vec<String>) {
     let deny_list = parse_hash_list(deny);
-    let (all, only) = uav_size_with_default(value, false);
+    let (all, only) = uav_size_with_default(value, default_on);
     (all, only, deny_list)
+}
+
+#[cfg(test)]
+fn parse_f16_host(value: Option<&str>, deny: Option<&str>) -> (bool, Vec<String>, Vec<String>) {
+    parse_f16_host_with_default(value, deny, false)
 }
 
 fn f16_host_match(all: bool, only: &[String], deny: &[String], hex: &str) -> bool {
@@ -2360,5 +2400,13 @@ pub(crate) mod tests {
         assert!(super::f16_host_linked_match(all, &only, &deny, "8899aabbccddeeff", Some("0123456789abcdef")));
         assert!(!super::f16_host_linked_match(all, &only, &deny, "0123456789abcdef", Some("0011223344556677")));
         assert!(!super::f16_host_linked_match(all, &only, &deny, "8899aabbccddeeff", None));
+
+        // Native Metal default turns host FP16 on when unset, while honoring =0 and denylist.
+        let (all, only, deny) = super::parse_f16_host_with_default(None, None, true);
+        assert!(all && only.is_empty() && deny.is_empty());
+        let (all, only, deny) = super::parse_f16_host_with_default(Some("0"), None, true);
+        assert!(!all && only.is_empty() && deny.is_empty());
+        let (all, only, deny) = super::parse_f16_host_with_default(None, Some("fedcba9876543210"), true);
+        assert!(all && only.is_empty() && deny == ["fedcba9876543210"]);
     }
 }

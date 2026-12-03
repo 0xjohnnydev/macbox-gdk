@@ -314,11 +314,19 @@ static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
 /// is not timed; a clock read costs a Wine call.
 static TIMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+fn metal_switch(name: &str) -> bool {
+    match std::env::var_os(name) {
+        Some(v) => crate::switch::value_is_on(Some(v.as_os_str())),
+        None => !cfg!(test) && crate::metal::on(),
+    }
+}
+
 /// Whether pages guarded before are guarded again without asking what memory
-/// they are (`MACBOX_VETTED_PAGES=1`, from 64bitMango 131721b7; off by default).
+/// they are (`MACBOX_VETTED_PAGES=1`, from 64bitMango 131721b7; defaults on
+/// for native Metal, override with `=0`).
 fn vetted_pages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("MACBOX_VETTED_PAGES"))
+    *ON.get_or_init(|| metal_switch("MACBOX_VETTED_PAGES"))
 }
 
 /// mac: since the last frame line, the exceptions the write-fault handler
@@ -356,10 +364,11 @@ fn timed_protect(f: impl FnOnce() -> bool) -> bool {
 /// the lock, as before. Fixed and never allocated: the handler writes it.
 static OPENED_BLOCKS: [AtomicU64; 1 << 12] = [const { AtomicU64::new(0) }; 1 << 12];
 
-/// Whether faults on blocks found open skip the lock (`MACBOX_OPENED_FAULTS`).
+/// Whether faults on blocks found open skip the lock (`MACBOX_OPENED_FAULTS`;
+/// defaults on for native Metal, override with `=0`).
 fn opened_faults() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("MACBOX_OPENED_FAULTS"))
+    *ON.get_or_init(|| metal_switch("MACBOX_OPENED_FAULTS"))
 }
 
 fn opened_slot(page: usize) -> &'static AtomicU64 {
@@ -850,10 +859,10 @@ fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind)
 }
 
 /// Whether `protect_noting` asks about runs of pages at once
-/// (`MACBOX_WATCH_RUNS=1`, off by default).
+/// (`MACBOX_WATCH_RUNS=1`, defaults on for native Metal, override with `=0`).
 fn watch_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("MACBOX_WATCH_RUNS"))
+    *ON.get_or_init(|| metal_switch("MACBOX_WATCH_RUNS"))
 }
 
 /// Whether all of `[at, at + len)` lies in one write-watched pool (one

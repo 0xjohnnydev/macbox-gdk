@@ -31,14 +31,32 @@ const LOCKS: u8 = 2;
 /// Big copies in pieces.
 const WIDE: u8 = 4;
 
-/// `MACBOX_NMT_COPIES`'s rule: the parts it switches on.
-fn rule(value: Option<&str>) -> u8 {
+/// `MACBOX_NMT_COPIES`'s rule: the parts it switches on, defaulting to
+/// `locks` on native Metal when unset.
+fn rule_with_default(value: Option<&str>, default_metal: bool) -> u8 {
     match value.map(str::trim) {
-        None | Some("" | "0" | "off") => 0,
+        None => if default_metal { COUNT | LOCKS } else { 0 },
+        Some("" | "0" | "off") => 0,
         Some("count") => COUNT,
         Some("locks") => COUNT | LOCKS,
         Some("wide") => COUNT | WIDE,
         Some(_) => COUNT | LOCKS | WIDE,
+    }
+}
+
+#[cfg(test)]
+fn rule(value: Option<&str>) -> u8 {
+    rule_with_default(value, false)
+}
+
+fn metal_default() -> bool {
+    #[cfg(windows)]
+    {
+        !cfg!(test) && crate::metal::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -59,7 +77,7 @@ fn mode() -> u8 {
     }
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = rule(std::env::var("MACBOX_NMT_COPIES").ok().as_deref());
+        let mode = rule_with_default(std::env::var("MACBOX_NMT_COPIES").ok().as_deref(), metal_default());
         if mode != 0 {
             tracing::info!(
                 mode = name(mode),
@@ -281,6 +299,9 @@ pub(crate) mod tests {
         for v in ["0", "count", "locks", "wide", "1"] {
             assert_eq!(name(rule(Some(v))), if v == "0" { "off" } else { v });
         }
+        assert_eq!(rule_with_default(None, true), COUNT | LOCKS);
+        assert_eq!(rule_with_default(Some("0"), true), 0);
+        assert_eq!(rule_with_default(Some("off"), true), 0);
     }
 
     #[test]

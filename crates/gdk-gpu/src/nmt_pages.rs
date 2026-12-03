@@ -58,10 +58,14 @@ pub(crate) const MANY_VIEWS: usize = 64;
 /// The guards' page, `crate::watch::PAGE` (that module is Windows only).
 const PAGE: usize = 64 << 10;
 
-/// `MACBOX_NMT_PAGES`'s rule: the parts it switches on.
-fn rule(value: Option<&str>) -> u8 {
+/// `MACBOX_NMT_PAGES`'s rule: the parts it switches on, defaulting to
+/// `1` (`copies,views`) on native Metal when unset.
+fn rule_with_default(value: Option<&str>, default_metal: bool) -> u8 {
+    let Some(raw) = value else {
+        return if default_metal { COUNT | COPIES | VIEWS } else { 0 };
+    };
     let mut mode = 0;
-    for part in value.unwrap_or("").split(',').map(str::trim) {
+    for part in raw.split(',').map(str::trim) {
         mode |= match part {
             "" | "0" | "off" => 0,
             "count" => COUNT,
@@ -74,6 +78,22 @@ fn rule(value: Option<&str>) -> u8 {
         };
     }
     mode
+}
+
+#[cfg(test)]
+fn rule(value: Option<&str>) -> u8 {
+    rule_with_default(value, false)
+}
+
+fn metal_default() -> bool {
+    #[cfg(windows)]
+    {
+        !cfg!(test) && crate::metal::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn name(mode: u8) -> String {
@@ -101,7 +121,7 @@ pub(crate) fn mode() -> u8 {
     }
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = rule(std::env::var("MACBOX_NMT_PAGES").ok().as_deref());
+        let mode = rule_with_default(std::env::var("MACBOX_NMT_PAGES").ok().as_deref(), metal_default());
         if mode != 0 {
             tracing::info!(
                 mode = %name(mode),
@@ -342,6 +362,9 @@ pub(crate) mod tests {
         }
         assert_eq!(name(rule(Some("1"))), "copies,views");
         assert_eq!(name(0), "off");
+        assert_eq!(rule_with_default(None, true), COUNT | COPIES | VIEWS);
+        assert_eq!(rule_with_default(Some("0"), true), 0);
+        assert_eq!(rule_with_default(Some("off"), true), 0);
     }
 
     #[test]

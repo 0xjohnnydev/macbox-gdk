@@ -221,6 +221,10 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// Header flag on `Kind::Barrier`: texture-only barrier that cannot
+    /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
+    pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
+    pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -278,6 +282,21 @@ impl Stream {
     pub(crate) fn barrier(&mut self) {
         if !self.last_barrier {
             self.push(Kind::Barrier, &[]);
+        } else if let Some(last) = self.words.last_mut() {
+            // Upgrade a preceding texture-only barrier to a full barrier.
+            *last &= !Self::BARRIER_NO_INDIRECT_BIT;
+        }
+    }
+
+    /// Texture-only memory barrier: executes identically to [`Stream::barrier`]
+    /// at its stream position, while signalling to the Metal encoder that
+    /// indirect argument buffers are unaffected so clamp batches may span it.
+    pub(crate) fn barrier_no_indirect(&mut self) {
+        if !self.last_barrier {
+            self.last_barrier = true;
+            self.last_op = self.words.len() + 1;
+            self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
+            self.commands += 1;
         }
     }
 
@@ -946,5 +965,23 @@ mod tests {
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);
+    }
+
+    #[test]
+    fn barrier_no_indirect_flag_and_upgrade() {
+        let mut s = Stream::default();
+        s.barrier_no_indirect();
+        s.barrier_no_indirect();
+        assert_eq!(s.words(), &[Stream::BARRIER_NO_INDIRECT_WORD]);
+        // A full barrier immediately following upgrades the word in place.
+        s.barrier();
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
+        // A texture-only barrier after a full barrier does not downgrade it.
+        s.barrier_no_indirect();
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
+        // After another command, a fresh texture-only barrier carries the bit.
+        s.fill(7, 0, 16, 0);
+        s.barrier_no_indirect();
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
     }
 }

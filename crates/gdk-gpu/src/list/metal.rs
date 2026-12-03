@@ -2196,6 +2196,7 @@ extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
 }
 
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::DispatchX, flags, 0, 0, 0);
     super::count_dispatch();
     dispatch_with(this, [x, y, z], flags);
 }
@@ -2205,6 +2206,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     let mut touched: Vec<This> = Vec::new();
     let mut global_barrier = count == 0 || barriers.is_null();
     let mut need_barrier = global_barrier;
+    let mut all_textures = !global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -2224,8 +2226,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 need_barrier = true;
                 if b.kind == 1 || b.first.is_null() {
                     global_barrier = true;
+                    all_textures = false;
                 } else {
                     touched.push(b.first);
+                    if all_textures
+                        && (crate::metal::texture::texture(b.first).is_none()
+                            || crate::resource::buffer_bytes(b.first).is_some())
+                    {
+                        all_textures = false;
+                    }
                 }
                 continue;
             }
@@ -2237,13 +2246,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             need_barrier = true;
             if b.first.is_null() {
                 global_barrier = true;
+                all_textures = false;
                 continue;
             }
             touched.push(b.first);
+            let tex = crate::metal::texture::texture(b.first);
+            if all_textures && (tex.is_none() || crate::resource::buffer_bytes(b.first).is_some()) {
+                all_textures = false;
+            }
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
-                && let Some(t) = crate::metal::texture::texture(b.first)
+                && let Some(t) = tex
                 && format::has_depth(t.format)
                 && t.depth_twin().is_some()
             {
@@ -2263,6 +2277,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 }
                 syncs.push((t, to_depth));
                 global_barrier = true;
+                all_textures = false;
             }
         }
     }
@@ -2300,7 +2315,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
-            r.current.stream.barrier();
+            if !global_barrier && all_textures {
+                r.current.stream.barrier_no_indirect();
+            } else {
+                r.current.stream.barrier();
+            }
         }
         for (t, to_depth) in syncs {
             let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
@@ -3398,11 +3417,13 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     with_state(this, |r| r.current.after.push((address, what, bytes)));
 }
 
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Write32, flush, flags, 0, 0);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
 }
 
-extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
+    crate::sync_census::note(crate::sync_census::Site::Write64, flush, flags, 0, 0);
     let what = super::written_kind(value, flags);
     defer_write(this, address, what, 8);
 }
@@ -3417,7 +3438,8 @@ fn wait(this: This, wait: ValueWait) {
     });
 }
 
-extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    crate::sync_census::note(crate::sync_census::Site::SyncBottom, flags, control, address, size);
     static SYNCS: AtomicU64 = AtomicU64::new(0);
     let n = SYNCS.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n == 100 || n == 10_000 {

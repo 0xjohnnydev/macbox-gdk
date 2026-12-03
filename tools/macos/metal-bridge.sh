@@ -101,15 +101,19 @@ static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
 // on a background serial queue (never blocking lookups or stalling on huge saves).
 static NSString *ir_cache_dir;
 static NSString *archive_root;
-static NSString *write_archive_path;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 static NSArray<id<MTLBinaryArchive>> *read_archives;
-static id<MTLBinaryArchive> write_archive;
-static int write_archive_loaded;
-static int write_shard_idx;
+// Separate binary archive write streams for vertex render (0), compute (1),
+// mesh+fragment (2), and object+mesh+fragment geometry emulation (3) so Apple's
+// gpuarchiver never mixes mismatched pipeline stage layouts in one shard.
+enum { ARCHIVE_KIND_RENDER = 0, ARCHIVE_KIND_COMPUTE = 1, ARCHIVE_KIND_MESH = 2, ARCHIVE_KIND_GEOM = 3, ARCHIVE_KINDS = 4 };
+static NSString *write_archive_path[ARCHIVE_KINDS];
+static id<MTLBinaryArchive> write_archive[ARCHIVE_KINDS];
+static int write_archive_loaded[ARCHIVE_KINDS];
+static int write_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
-static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
+static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
@@ -120,9 +124,18 @@ static int gpu_family;
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
 static const int ARCHIVE_MAX_SHARDS = 31;
 
-static NSString *archive_shard_path(int idx)
+static NSString *archive_shard_path(int kind, int idx)
 {
     if (!archive_root) return nil;
+    if (kind == ARCHIVE_KIND_COMPUTE) {
+        return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-c-%02d.metallib", idx]];
+    }
+    if (kind == ARCHIVE_KIND_MESH) {
+        return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-m-%02d.metallib", idx]];
+    }
+    if (kind == ARCHIVE_KIND_GEOM) {
+        return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-g-%02d.metallib", idx]];
+    }
     if (idx <= 0) return [archive_root stringByAppendingPathComponent:@"pipelines.metallib"];
     return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%02d.metallib", idx]];
 }
@@ -171,6 +184,8 @@ static BOOL external_cache_path(NSString *path)
 static uint64_t ir_compat_flags(void);
 
 // `raw`: the cache folder the caller found in its environment (empty: none).
+static int is_transient_compiler_error(NSError *error);
+
 static void init_cache(const char *raw)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -199,97 +214,117 @@ static void init_cache(const char *raw)
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
     archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
     NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
-    int last_existing = -1;
-    u64 last_size = 0;
-    for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
-        NSString *p = archive_shard_path(idx);
-        u64 sz = file_size_bytes(p);
-        if (!sz) continue;
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        bd.url = [NSURL fileURLWithPath:p];
-        err = nil;
-        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (a) {
-            [loaded addObject:a];
-            atomic_fetch_add(&archive_shards_loaded, 1);
-            last_existing = idx;
-            last_size = sz;
-        } else {
-            fprintf(stderr, "macbox_metal: binary archive %s reload failed (%s), skipping\n",
-                    p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
+    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        int last_existing = -1;
+        u64 last_size = 0;
+        for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
+            NSString *p = archive_shard_path(kind, idx);
+            u64 sz = file_size_bytes(p);
+            if (!sz) continue;
+            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+            bd.url = [NSURL fileURLWithPath:p];
+            err = nil;
+            id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+            if (a) {
+                [loaded addObject:a];
+                atomic_fetch_add(&archive_shards_loaded, 1);
+                last_existing = idx;
+                last_size = sz;
+            } else {
+                fprintf(stderr, "macbox_metal: binary archive %s reload failed (%s), skipping\n",
+                        p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
+            }
         }
+        if (last_existing < 0) {
+            write_shard_idx[kind] = 0;
+        } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
+            write_shard_idx[kind] = last_existing;
+        } else if (last_existing < ARCHIVE_MAX_SHARDS) {
+            write_shard_idx[kind] = last_existing + 1;
+        } else {
+            write_shard_idx[kind] = ARCHIVE_MAX_SHARDS;
+        }
+        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
     }
     read_archives = [loaded copy];
-    if (last_existing < 0) {
-        write_shard_idx = 0;
-    } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
-        write_shard_idx = last_existing;
-    } else if (last_existing < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx = last_existing + 1;
-    } else {
-        write_shard_idx = ARCHIVE_MAX_SHARDS;
-    }
-    write_archive_path = archive_shard_path(write_shard_idx);
 }
 
-static void ensure_write_archive_on_queue(void)
+static void ensure_write_archive_on_queue(int kind)
 {
-    if (write_archive_loaded) return;
-    write_archive_loaded = 1;
-    if (!write_archive_path) return;
+    if (write_archive_loaded[kind]) return;
+    write_archive_loaded[kind] = 1;
+    if (!write_archive_path[kind]) return;
     MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
     NSError *err = nil;
-    u64 sz = file_size_bytes(write_archive_path);
+    u64 sz = file_size_bytes(write_archive_path[kind]);
     if (sz > 0 && sz < ARCHIVE_SHARD_MAX_BYTES) {
-        bd.url = [NSURL fileURLWithPath:write_archive_path];
-        write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        bd.url = [NSURL fileURLWithPath:write_archive_path[kind]];
+        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
     }
-    if (!write_archive) {
+    if (!write_archive[kind]) {
         bd.url = nil;
         err = nil;
-        write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive) archive_warn(&archive_save_failures, "creation", write_archive_path, err.localizedDescription.UTF8String);
+        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
+    }
+}
+
+static void save_archive_kind_on_queue(int kind)
+{
+    if (!write_archive[kind] || !write_archive_path[kind]) return;
+    u64 dirty = atomic_exchange(&archive_dirty_count[kind], 0);
+    if (!dirty) return;
+    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", write_archive_path[kind], (int)getpid()];
+    if (!external_cache_path(tmp) || !external_cache_path(write_archive_path[kind])) {
+        archive_warn(&archive_save_failures, "save", write_archive_path[kind], "path inside the source tree");
+        return;
+    }
+    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
+    NSError *err = nil;
+    if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
+        archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
+        unlink(tmp.UTF8String);
+        if (is_transient_compiler_error(err)) {
+            atomic_fetch_add(&archive_dirty_count[kind], dirty);
+        } else {
+            // Reset a poisoned write archive so future pipelines still serialize cleanly.
+            write_archive[kind] = nil;
+            write_archive_loaded[kind] = 0;
+            if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
+                write_shard_idx[kind]++;
+                write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+            }
+        }
+        return;
+    }
+    if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
+        archive_warn(&archive_rename_failures, "rename", write_archive_path[kind], strerror(errno));
+        unlink(tmp.UTF8String);
+        return;
+    }
+    atomic_fetch_add(&archive_shards_written, 1);
+    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
+        write_shard_idx[kind]++;
+        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
     }
 }
 
 static void save_archive_on_queue(void)
 {
-    if (!write_archive || !write_archive_path) return;
-    u64 dirty = atomic_exchange(&archive_dirty_count, 0);
-    if (!dirty) return;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", write_archive_path, (int)getpid()];
-    if (!external_cache_path(tmp) || !external_cache_path(write_archive_path)) {
-        archive_warn(&archive_save_failures, "save", write_archive_path, "path inside the source tree");
-        return;
-    }
-    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    NSError *err = nil;
-    if (![write_archive serializeToURL:tmp_url error:&err]) {
-        archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
-        unlink(tmp.UTF8String);
-        return;
-    }
-    if (rename(tmp.UTF8String, write_archive_path.UTF8String) != 0) {
-        archive_warn(&archive_rename_failures, "rename", write_archive_path, strerror(errno));
-        unlink(tmp.UTF8String);
-        return;
-    }
-    atomic_fetch_add(&archive_shards_written, 1);
-    if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx++;
-        write_archive_path = archive_shard_path(write_shard_idx);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive) archive_warn(&archive_save_failures, "creation", write_archive_path, err.localizedDescription.UTF8String);
+    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        save_archive_kind_on_queue(kind);
     }
 }
 
-static void mark_archive_dirty_on_queue(void)
+static void mark_archive_dirty_on_queue(int kind)
 {
-    u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
+    u64 n = atomic_fetch_add(&archive_dirty_count[kind], 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 64) {
-        save_archive_on_queue();
+    if (n >= 128) {
+        save_archive_kind_on_queue(kind);
         return;
     }
     if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
@@ -309,7 +344,7 @@ static int archive_write_enabled(void)
     return on && archive_save_queue != nil;
 }
 
-static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
+static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
 {
     if (!archive_write_enabled()) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 4096) {
@@ -318,10 +353,10 @@ static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
     }
     dispatch_async(archive_save_queue, ^{
         @autoreleasepool {
-            ensure_write_archive_on_queue();
-            if (write_archive) {
-                add_fn(write_archive);
-                mark_archive_dirty_on_queue();
+            ensure_write_archive_on_queue(kind);
+            if (write_archive[kind]) {
+                add_fn(write_archive[kind], write_archive_path[kind]);
+                mark_archive_dirty_on_queue(kind);
             }
         }
         atomic_fetch_sub(&archive_pending, 1);
@@ -352,8 +387,8 @@ struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc, render_pipelined;
     u64 dispatches, draws, mesh_draws;
-    u64 ind_c_batches, ind_c_calls, ind_r_batches, ind_r_calls;
-    u64 barriers_c, barriers_r, sync_depth, clear_uav, res_commits;
+    u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls;
+    u64 barriers_c, barriers_c_imp, barriers_r, sync_depth, clear_uav, res_commits;
     u64 res_commit_ns;
     u64 enc_cpu_ns;
     u64 last_report_ns;
@@ -365,6 +400,24 @@ static _Atomic u64 gstats_gpu_gap_n2;
 static _Atomic u64 gstats_gpu_gap_max_ns;
 static double gstats_last_gpu_end;
 static os_unfair_lock gstats_gap_lock = OS_UNFAIR_LOCK_INIT;
+
+static void stats_note_gpu_span(double gpu_start, double gpu_end)
+{
+    os_unfair_lock_lock(&gstats_gap_lock);
+    if (gstats_last_gpu_end > 0.0 && gpu_start > gstats_last_gpu_end) {
+        double gap = gpu_start - gstats_last_gpu_end;
+        if (gap < 1.0) {
+            u64 gn = (u64)(gap * 1e9);
+            atomic_fetch_add(&gstats_gpu_gap_ns, gn);
+            if (gn > 200000ull) atomic_fetch_add(&gstats_gpu_gap_n02, 1);
+            if (gn > 2000000ull) atomic_fetch_add(&gstats_gpu_gap_n2, 1);
+            u64 prev_max = atomic_load(&gstats_gpu_gap_max_ns);
+            while (gn > prev_max && !atomic_compare_exchange_weak(&gstats_gpu_gap_max_ns, &prev_max, gn)) {}
+        }
+    }
+    if (gpu_end > gstats_last_gpu_end) gstats_last_gpu_end = gpu_end;
+    os_unfair_lock_unlock(&gstats_gap_lock);
+}
 
 enum {
     GPROF_COMP_TITLE = 0,
@@ -378,7 +431,8 @@ enum {
     GPROF_BLIT_SDEPTH = 8,
     GPROF_BLIT_OTHER  = 9,
     GPROF_CB_WALL_NS  = 10,
-    GPROF_BUCKETS     = 11,
+    GPROF_MFX_WALL_NS = 11,
+    GPROF_BUCKETS     = 12,
     GPROF_MAX_SAMPLES = 4096,
     GPROF_MAX_RECS    = 1024,
     GPROF_SLOTS       = 32,
@@ -502,17 +556,17 @@ static void stats_maybe_report_locked(void)
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
-            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
-            "bar(c=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
+            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
+            "bar(c=%.1f+%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG rh=%llu/%.2fG bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
             "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
-            gstats.ind_c_batches / f, gstats.ind_c_calls / f,
+            gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
-            gstats.barriers_c / f, gstats.barriers_r / f,
+            gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_r / f,
             gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
             (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
@@ -538,6 +592,7 @@ static void stats_maybe_report_locked(void)
         if (w1 > gprof_cal_wall_ns && g1 > gprof_cal_gpu) {
             double to_ms = ((double)(w1 - gprof_cal_wall_ns) / (double)(g1 - gprof_cal_gpu)) * 1e-6 / f;
             double cb_ms = (double)raw[GPROF_CB_WALL_NS] * 1e-6 / f;
+            double mfx_ms = (double)raw[GPROF_MFX_WALL_NS] * 1e-6 / f;
             double ct = raw[GPROF_COMP_TITLE] * to_ms;
             double cc = raw[GPROF_COMP_CLAMP] * to_ms;
             double cm = raw[GPROF_COMP_MIX] * to_ms;
@@ -550,9 +605,9 @@ static void stats_maybe_report_locked(void)
             double bo = raw[GPROF_BLIT_OTHER] * to_ms;
             double enc_sum = ct + cc + cm + ca + rd + rc + bs + bo;
             fprintf(stderr,
-                    "macbox_metal: gpu_ms/frame (n=%llu): cb=%.2f | comp(title=%.2f clamp=%.2f mix=%.2f aux=%.2f) "
+                    "macbox_metal: gpu_ms/frame (n=%llu): cb=%.2f mfx=%.2f | comp(title=%.2f clamp=%.2f mix=%.2f aux=%.2f) "
                     "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f\n",
-                    gstats.frames, cb_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum);
+                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum);
             struct gprof_chot csnap[512];
             struct gprof_rhot rsnap[64];
             u64 cn = 0, rn = 0;
@@ -1986,7 +2041,7 @@ static int fast_ir_mode(void)
     static int mode = -1;
     if (mode < 0) {
         const char *v = getenv("MACBOX_METAL_FAST_IR");
-        mode = (v && v[0]) ? atoi(v) : 0;
+        mode = (v && v[0]) ? atoi(v) : 1;
     }
     return mode;
 }
@@ -2318,6 +2373,47 @@ static int is_transient_compiler_error(NSError *error)
             || [desc rangeOfString:@"XPC" options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
+// Cap concurrent live Metal compiler XPC requests (archive hits stay unthrottled)
+// and serialize transient XPC retries so worker bursts never thundering-herd
+// MTLCompilerService into dropping connections.
+static dispatch_semaphore_t compiler_xpc_sem(void)
+{
+    static dispatch_semaphore_t sem;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_METAL_COMPILER_JOBS");
+        long n = (v && v[0]) ? strtol(v, NULL, 10) : 4;
+        if (n < 1) n = 1;
+        if (n > 16) n = 16;
+        sem = dispatch_semaphore_create(n);
+    });
+    return sem;
+}
+static pthread_mutex_t compiler_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static id compile_with_retry(const char *kind_name, NSError **out_error, id (^build)(NSError **))
+{
+    dispatch_semaphore_t sem = compiler_xpc_sem();
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    NSError *err = nil;
+    id obj = build(&err);
+    dispatch_semaphore_signal(sem);
+    if (!obj && is_transient_compiler_error(err)) {
+        pthread_mutex_lock(&compiler_retry_lock);
+        for (int retry = 0; !obj && retry < 2 && is_transient_compiler_error(err); retry++) {
+            fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s pipeline (%d/2)\n", kind_name, retry + 1);
+            usleep((useconds_t)(100000u << retry));
+            err = nil;
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            obj = build(&err);
+            dispatch_semaphore_signal(sem);
+        }
+        pthread_mutex_unlock(&compiler_retry_lock);
+    }
+    if (out_error) *out_error = err;
+    return obj;
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -2351,17 +2447,13 @@ static NTSTATUS make_pipeline(void *p)
         } else {
             if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
             cd.binaryArchives = nil;
-            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
-            if (!pipeline && is_transient_compiler_error(error)) {
-                fprintf(stderr, "macbox_metal: compiler service interrupted; retrying compute pipeline once\n");
-                usleep(50000);
-                error = nil;
-                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
-            }
+            pipeline = compile_with_retry("compute", &error, ^id(NSError **e) {
+                return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:e];
+            });
             if (pipeline) {
-                enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                enqueue_archive_add(ARCHIVE_KIND_COMPUTE, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                     NSError *e = nil;
-                    if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e]) archive_warn(&archive_add_failures, "compute pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
+                    if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e]) archive_warn(&archive_add_failures, "compute pipeline registration", wp, e.localizedDescription.UTF8String);
                 });
             }
         }
@@ -2498,17 +2590,15 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
-                    pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
-                    if (!pipeline && is_transient_compiler_error(error)) {
-                        fprintf(stderr, "macbox_metal: compiler service interrupted; retrying render pipeline once\n");
-                        usleep(50000);
-                        error = nil;
-                        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
-                    }
-                    if (pipeline) {
-                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                    pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
+                        return [device newRenderPipelineStateWithDescriptor:d error:e];
+                    });
+                    // Depth-only render pipelines (fragment == nil) trigger Apple gpuarchiver
+                    // serialization failures ("expecting 'fragment' stage") and compile fast.
+                    if (pipeline && fragment) {
+                        enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
-                            if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
+                            if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
                         });
                     }
                 }
@@ -2536,17 +2626,13 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    if (!pipeline && is_transient_compiler_error(error)) {
-                        fprintf(stderr, "macbox_metal: compiler service interrupted; retrying mesh pipeline once\n");
-                        usleep(50000);
-                        error = nil;
-                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    }
-                    if (pipeline) {
-                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                    pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
+                        return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                    });
+                    if (pipeline && fragment) {
+                        enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
-                            if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
+                            if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", wp, e.localizedDescription.UTF8String);
                         });
                     }
                 }
@@ -2575,17 +2661,13 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    if (!pipeline && is_transient_compiler_error(error)) {
-                        fprintf(stderr, "macbox_metal: compiler service interrupted; retrying mesh pipeline once\n");
-                        usleep(50000);
-                        error = nil;
-                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    }
-                    if (pipeline) {
-                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                    pipeline = compile_with_retry("geom", &error, ^id(NSError **e) {
+                        return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                    });
+                    if (pipeline && fragment) {
+                        enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
-                            if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", write_archive_path, e.localizedDescription.UTF8String);
+                            if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "geom pipeline registration", wp, e.localizedDescription.UTF8String);
                         });
                     }
                 }
@@ -2698,6 +2780,10 @@ enum {
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
+// Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
+// indirect argument buffers, so clamp look-ahead may batch across it while
+// the barrier itself still executes at its exact stream position.
+static const u64 K_BARRIER_NO_IND = 1ull << 32;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -3325,19 +3411,26 @@ static NTSTATUS submit(void *p)
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
+        u64 cur_vp_n = 0, cur_vp[48] = {0}, cur_sc_n = 0, cur_sc[32] = {0};
+        u64 cur_vb_buf[32] = {0}, cur_vb_off[32] = {0}, cur_vb_str[32] = {0};
+        uint8_t cur_vb_set[32] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
         // - default (`pipeline`): `MTLDispatchTypeConcurrent` with an automatic
-        //   memory barrier whenever the compute pipeline changes (matching
-        //   per-pass ordering while allowing consecutive same-pipeline /
-        //   indirect compute dispatches to overlap across GPU cores).
+        //   memory barrier on every compute pipeline switch (both direct and
+        //   indirect).
+        // - `direct`: opt-in `MTLDispatchTypeConcurrent` with an automatic
+        //   memory barrier only on direct compute (`K_DISPATCH`) pipeline
+        //   switches, letting back-to-back indirect compute (`K_INDIRECT`)
+        //   passes overlap until an explicit `K_BARRIER`.
         // - `1`: strict `MTLDispatchTypeSerial` (drains after every dispatch).
         // - `0`: full `MTLDispatchTypeConcurrent` (only explicit barriers sync).
         static int serial_compute = -1;
         if (serial_compute < 0) {
             const char *v = getenv("MACBOX_METAL_SERIAL_COMPUTE");
             if (!v || !v[0] || strcmp(v, "pipeline") == 0) serial_compute = 2;
+            else if (strcmp(v, "direct") == 0) serial_compute = 3;
             else if (strcmp(v, "0") == 0) serial_compute = 0;
             else serial_compute = 1;
         }
@@ -3352,8 +3445,8 @@ static NTSTATUS submit(void *p)
         u64 st_enc_t0 = st_on ? now_ns() : 0;
         u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
-        u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
-        u64 st_bc = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
+        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
+        u64 st_bc = 0, st_bc_imp = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
         int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
         static int tbdr_pipeline = -1;
@@ -3361,12 +3454,26 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("MACBOX_METAL_TBDR_PIPELINE");
             tbdr_pipeline = (!v || strcmp(v, "0") != 0);
         }
+        // Direct dispatch for uncounted single-record indirect compute (`o[5] == 0 && records == 1`):
+        // avoids GPU clamp_batch + MTLFence compute encoder splits (`=1` default, `=2` fence split on dirty, `=0` off).
+        static int direct_ind_c = -1;
+        if (direct_ind_c < 0) {
+            const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
+            direct_ind_c = (v && v[0]) ? atoi(v) : 1;
+        }
+        int compute_wrote_since_enc = 0;
+        int ind_c_saw_barrier = 0;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
         // Command buffers split across separate submissions always serialize at entry.
         if (rfence_armed) render_barrier_pending = 1;
         int gprof_slot = -1;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot) : nil;
+        MTLTimestamp gprof_min_ts = 0;
+        if (gprof_sb) {
+            MTLTimestamp _c = 0;
+            [device sampleTimestamps:&_c gpuTimestamp:&gprof_min_ts];
+        }
         struct gprof_rec gprof_recs[GPROF_MAX_RECS];
         u64 gprof_rc = 0, gprof_nsamp = 0;
         int gprof_cur = -1;
@@ -3377,8 +3484,8 @@ static NTSTATUS submit(void *p)
             else if (_cp != (h)) gprof_recs[gprof_cur].cpipe = ~0ull; \
         } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
@@ -3441,6 +3548,7 @@ static NTSTATUS submit(void *p)
                         u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9); \
                         atomic_fetch_add(gpu_word, cb_ns); \
                         if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns); \
+                        if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime); \
                     } \
                 }]; \
                 [_pre_cb commit]; \
@@ -3584,12 +3692,45 @@ static NTSTATUS submit(void *p)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
+                    if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
+                        if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
+                            END_COMPUTE
+                            COMPUTE
+                        } else if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                            st_bc_imp++;
+                            compute_dirty = 0;
+                        }
+                        if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
+                        st_icu1++;
+                        if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                        if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
+                        if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
+                        if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
+                            u64 toff = tlab_used;
+                            memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
+                            tlab_used += (o[12] + 15) & ~15ull;
+                            if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
+                            else [compute setBufferOffset:toff atIndex:2];
+                        } else {
+                            [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                            cur_ctlab = 0;
+                        }
+                        [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
+                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        GPROF_TAG(1);
+                        GPROF_CPIPE(o[8]);
+                        st_icc += 1;
+                        compute_dirty = 1;
+                        compute_wrote_since_enc = 1;
+                        break;
+                    }
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        // Batch all kind-2 K_INDIRECTs within the same barrier-free compute
-                        // region (K_DISPATCH without an intervening K_BARRIER cannot write an
-                        // INDIRECT_ARGUMENT buffer under D3D12 rules), cutting encoder splits.
+                        // Batch all kind-2 K_INDIRECTs across barrier-free compute dispatches,
+                        // texture-only barriers (K_BARRIER_NO_IND), and texture-only UAV clears,
+                        // cutting redundant clamp + MTLFence compute encoder splits.
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
@@ -3597,8 +3738,10 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if (skind == K_DISPATCH && sl == 12) {
-                                // Barrier-free compute dispatch: safe to look past.
+                            } else if ((skind == K_DISPATCH && sl == 12)
+                                       || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
+                                       || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
+                                // Cannot modify indirect argument buffers: safe to look past.
                             } else {
                                 break;
                             }
@@ -3634,8 +3777,10 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if (skind == K_DISPATCH && sl == 12) {
-                                    // Barrier-free compute dispatch: keep scanning.
+                                } else if ((skind == K_DISPATCH && sl == 12)
+                                           || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
+                                           || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
+                                    // Cannot modify indirect argument buffers: keep scanning.
                                 } else {
                                     break;
                                 }
@@ -3661,8 +3806,10 @@ static NTSTATUS submit(void *p)
                     if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
                     if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        st_bc_imp++;
                         compute_dirty = 0;
                     }
+                    if (o[5] == 0 && records == 1) st_icu1++;
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -3683,6 +3830,7 @@ static NTSTATUS submit(void *p)
                     GPROF_CPIPE(o[8]);
                     st_icc += records;
                     compute_dirty = 1;
+                    compute_wrote_since_enc = 1;
                     break;
                 }
                 if (!render) { ok = 0; break; }
@@ -3729,8 +3877,9 @@ static NTSTATUS submit(void *p)
                 if (len != 12) { ok = 0; break; }
                 if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[0]) { END_COMPUTE }
                 COMPUTE
-                if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[0]) {
+                if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    st_bc_imp++;
                     compute_dirty = 0;
                 }
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
@@ -3752,6 +3901,7 @@ static NTSTATUS submit(void *p)
                 GPROF_CPIPE(o[0]);
                 st_disp++;
                 compute_dirty = 1;
+                compute_wrote_since_enc = 1;
                 break;
             case K_BARRIER:
                 // Inside a compute encoder or a render pass, a memory barrier;
@@ -3762,6 +3912,7 @@ static NTSTATUS submit(void *p)
                     st_bc++;
                     compute_dirty = 0;
                 }
+                if (compute && (header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 if (render && render_dirty) {
                     [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                        afterStages:ALL_RENDER
@@ -3806,8 +3957,9 @@ static NTSTATUS submit(void *p)
                                    || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
                                    || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
                                    || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
-                                   || sk == K_EXPAND_RECTS_INDIRECT) {
-                            // Barrier-free render pass command: safe to hoist clamps across.
+                                   || sk == K_EXPAND_RECTS_INDIRECT
+                                   || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
+                            // Barrier-free render pass or texture-only barrier: safe to hoist clamps across.
                         } else {
                             break;
                         }
@@ -3850,8 +4002,9 @@ static NTSTATUS submit(void *p)
                                        || sk == K_BLEND_COLOR || sk == K_STENCIL_REF || sk == K_ARGS
                                        || sk == K_DRAW || sk == K_DRAW_INDEXED || sk == K_VERTEX_BUFFERS
                                        || sk == K_DRAW_GEOMETRY || sk == K_DRAW_MESH
-                                       || sk == K_EXPAND_RECTS_INDIRECT) {
-                                // Keep scanning the same barrier-free render-pass region.
+                                       || sk == K_EXPAND_RECTS_INDIRECT
+                                       || (sk == K_BARRIER && (h & K_BARRIER_NO_IND) != 0)) {
+                                // Keep scanning the same render-pass region.
                             } else {
                                 break;
                             }
@@ -4058,19 +4211,27 @@ static NTSTATUS submit(void *p)
                 break;
             case K_VIEWPORTS: {
                 if (len < 2 || !render || len != 2 + 3 * o[0] || o[0] > 16) { ok = 0; break; }
+                u64 vn = o[0];
+                if (cur_vp_n == vn && memcmp(cur_vp, o + 1, vn * 3 * sizeof(u64)) == 0) break;
+                cur_vp_n = vn;
+                memcpy(cur_vp, o + 1, vn * 3 * sizeof(u64));
                 MTLViewport v[16];
-                for (u64 i = 0; i < o[0]; i++) {
+                for (u64 i = 0; i < vn; i++) {
                     const u64 *x = o + 1 + 3 * i;
                     v[i] = (MTLViewport){as_float(x[0]), as_float(x[0] >> 32), as_float(x[1]), as_float(x[1] >> 32),
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
-                [render setViewports:v count:o[0]];
+                [render setViewports:v count:vn];
                 break;
             }
             case K_SCISSORS: {
                 if (len < 2 || !render || len != 2 + 2 * o[0] || o[0] > 16) { ok = 0; break; }
+                u64 sn = o[0];
+                if (cur_sc_n == sn && memcmp(cur_sc, o + 1, sn * 2 * sizeof(u64)) == 0) break;
+                cur_sc_n = sn;
+                memcpy(cur_sc, o + 1, sn * 2 * sizeof(u64));
                 MTLScissorRect r[16];
-                for (u64 i = 0; i < o[0]; i++) {
+                for (u64 i = 0; i < sn; i++) {
                     const u64 *x = o + 1 + 2 * i;
                     NSUInteger sx = (NSUInteger)(x[0] & 0xffffffff), sy = (NSUInteger)(x[0] >> 32);
                     NSUInteger sw = (NSUInteger)(x[1] & 0xffffffff), sh = (NSUInteger)(x[1] >> 32);
@@ -4080,7 +4241,7 @@ static NTSTATUS submit(void *p)
                     if (pass_h && sy + sh > pass_h) sh = pass_h - sy;
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
-                [render setScissorRects:r count:o[0]];
+                [render setScissorRects:r count:sn];
                 break;
             }
             case K_BLEND_COLOR:
@@ -4188,7 +4349,18 @@ static NTSTATUS submit(void *p)
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *b = o + 1 + 4 * i;
-                    [render setVertexBuffer:OBJ(b[1]) offset:b[2] attributeStride:b[3] atIndex:6 + b[0]];
+                    u64 slot = b[0];
+                    if (slot < 32 && cur_vb_set[slot] && cur_vb_buf[slot] == b[1]
+                        && cur_vb_off[slot] == b[2] && cur_vb_str[slot] == b[3]) {
+                        continue;
+                    }
+                    if (slot < 32) {
+                        cur_vb_set[slot] = 1;
+                        cur_vb_buf[slot] = b[1];
+                        cur_vb_off[slot] = b[2];
+                        cur_vb_str[slot] = b[3];
+                    }
+                    [render setVertexBuffer:OBJ(b[1]) offset:b[2] attributeStride:b[3] atIndex:6 + slot];
                 }
                 break;
             }
@@ -4595,7 +4767,11 @@ static NTSTATUS submit(void *p)
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                                     atomic_fetch_add(gpu_word, cb_ns);
-                                    if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                    if (gprof_sb) {
+                                        atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                        atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
+                                    }
+                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
                             [mfx_cb commit];
@@ -4736,7 +4912,11 @@ static NTSTATUS submit(void *p)
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                                     atomic_fetch_add(gpu_word, cb_ns);
-                                    if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                    if (gprof_sb) {
+                                        atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                        atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
+                                    }
+                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
                             [mfx_cb commit];
@@ -4865,7 +5045,11 @@ static NTSTATUS submit(void *p)
                                            && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                                     atomic_fetch_add(gpu_word, cb_ns);
-                                    if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                    if (gprof_sb) {
+                                        atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+                                        atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
+                                    }
+                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
                             [mfx_cb commit];
@@ -4946,10 +5130,12 @@ static NTSTATUS submit(void *p)
             case K_EXPAND_RECTS_INDIRECT: {
                 if (len < 9 || !render) { ok = 0; break; }
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
+                    u64 rslot = o[0] & 0xffffffffu;
+                    if (rslot < 32) cur_vb_set[rslot] = 0;
                     [render setVertexBuffer:rect_scratch
                                      offset:rect_offs[rect_seen++]
                             attributeStride:(o[3] & 0xffffffffu)
-                                    atIndex:6 + (o[0] & 0xffffffffu)];
+                                    atIndex:6 + rslot];
                     rect_expanded_next = 1;
                 }
                 break;
@@ -5159,9 +5345,11 @@ static NTSTATUS submit(void *p)
             gstats.mesh_draws += st_mesh;
             gstats.ind_c_batches += st_icb;
             gstats.ind_c_calls += st_icc;
+            gstats.ind_c_u1 += st_icu1;
             gstats.ind_r_batches += st_irb;
             gstats.ind_r_calls += st_irc;
             gstats.barriers_c += st_bc;
+            gstats.barriers_c_imp += st_bc_imp;
             gstats.barriers_r += st_br;
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
@@ -5203,22 +5391,7 @@ static NTSTATUS submit(void *p)
                 u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                 atomic_fetch_add(gpu_word, cb_ns);
                 if (gprof_sb && recs_heap) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
-                if (st_on) {
-                    os_unfair_lock_lock(&gstats_gap_lock);
-                    if (gstats_last_gpu_end > 0.0 && done.GPUStartTime > gstats_last_gpu_end) {
-                        double gap = done.GPUStartTime - gstats_last_gpu_end;
-                        if (gap < 1.0) {
-                            u64 gn = (u64)(gap * 1e9);
-                            atomic_fetch_add(&gstats_gpu_gap_ns, gn);
-                            if (gn > 200000ull) atomic_fetch_add(&gstats_gpu_gap_n02, 1);
-                            if (gn > 2000000ull) atomic_fetch_add(&gstats_gpu_gap_n2, 1);
-                            u64 prev_max = atomic_load(&gstats_gpu_gap_max_ns);
-                            while (gn > prev_max && !atomic_compare_exchange_weak(&gstats_gpu_gap_max_ns, &prev_max, gn)) {}
-                        }
-                    }
-                    if (done.GPUEndTime > gstats_last_gpu_end) gstats_last_gpu_end = done.GPUEndTime;
-                    os_unfair_lock_unlock(&gstats_gap_lock);
-                }
+                if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
             }
             if (gprof_sb && recs_heap) {
                 if (done.status == MTLCommandBufferStatusCompleted && nsamp_cap > 0) {
@@ -5233,7 +5406,8 @@ static NTSTATUS submit(void *p)
                             struct gprof_rec rec = recs_heap[ri];
                             if (rec.kind == 0) {
                                 u64 a0 = ts[rec.s0].timestamp, a1 = ts[rec.s1].timestamp;
-                                if (a0 != MTLCounterErrorValue && a1 != MTLCounterErrorValue && a1 >= a0) {
+                                if (a0 != 0 && a1 != 0 && a0 != MTLCounterErrorValue && a1 != MTLCounterErrorValue
+                                    && a0 >= gprof_min_ts && a1 >= a0) {
                                     u64 dt = a1 - a0;
                                     int b = GPROF_COMP_AUX;
                                     if ((rec.flags & 3) == 3) b = GPROF_COMP_MIX;
@@ -5250,8 +5424,10 @@ static NTSTATUS submit(void *p)
                             } else if (rec.kind == 1) {
                                 u64 v0 = ts[rec.s0].timestamp, v1 = ts[rec.s1].timestamp;
                                 u64 f0 = ts[rec.s2].timestamp, f1 = ts[rec.s3].timestamp;
-                                int v_ok = (v0 != MTLCounterErrorValue && v1 != MTLCounterErrorValue && v1 >= v0);
-                                int f_ok = (f0 != MTLCounterErrorValue && f1 != MTLCounterErrorValue && f1 >= f0);
+                                int v_ok = (v0 != 0 && v1 != 0 && v0 != MTLCounterErrorValue && v1 != MTLCounterErrorValue
+                                            && v0 >= gprof_min_ts && v1 >= v0);
+                                int f_ok = (f0 != 0 && f1 != 0 && f0 != MTLCounterErrorValue && f1 != MTLCounterErrorValue
+                                            && f0 >= gprof_min_ts && f1 >= f0);
                                 if (v_ok) loc[GPROF_REND_VTX] += (v1 - v0);
                                 if (f_ok) loc[GPROF_REND_FRAG] += (f1 - f0);
                                 u64 span = 0;
@@ -5275,7 +5451,8 @@ static NTSTATUS submit(void *p)
                                 }
                             } else if (rec.kind == 2) {
                                 u64 a0 = ts[rec.s0].timestamp, a1 = ts[rec.s1].timestamp;
-                                if (a0 != MTLCounterErrorValue && a1 != MTLCounterErrorValue && a1 >= a0) {
+                                if (a0 != 0 && a1 != 0 && a0 != MTLCounterErrorValue && a1 != MTLCounterErrorValue
+                                    && a0 >= gprof_min_ts && a1 >= a0) {
                                     loc[(rec.flags & 1) ? GPROF_BLIT_SDEPTH : GPROF_BLIT_OTHER] += (a1 - a0);
                                 }
                             }

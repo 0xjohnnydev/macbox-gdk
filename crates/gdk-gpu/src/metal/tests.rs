@@ -1992,3 +1992,60 @@ fn metalfx_temporal_to_interpolator_chain_works() {
         m.release(h);
     }
 }
+
+fn held_segment(waits: Vec<crate::hold::ValueWait>, done: u64, value: u64) -> std::sync::Arc<crate::list::metal::Segment> {
+    let mut segment = crate::list::metal::Segment::default();
+    segment.waits = waits;
+    segment.after = vec![(done, crate::queue::Written::Value(value), 8)];
+    std::sync::Arc::new(segment)
+}
+
+fn wait_for_word(at: u64, value: u64) {
+    let start = Instant::now();
+    // SAFETY: a word of the test's own memory, written by the completion thread.
+    while unsafe { (at as *const u64).read_volatile() } != value {
+        assert!(start.elapsed() < Duration::from_secs(5), "the held work's write never landed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
+    use crate::object::{HRESULT, S_OK, This, slot};
+    let Some(_m) = bridge("a_cpu_signal_runs_work_held_behind_its_fence_at_once") else { return };
+    let memory = Memory::new(1 << 16);
+    let done = memory.at as u64;
+    let mut fence = std::ptr::null();
+    assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+    let queue = memory.at as usize + 0x100;
+    queue::wait(queue as This, fence, 1);
+    queue::hold(queue, held_segment(Vec::new(), done, 7));
+    assert!(queue::holds(queue), "nothing held behind the fence wait");
+    assert_eq!(slot::<extern "system" fn(This, u64) -> HRESULT>(fence, 0x50)(fence, 1), S_OK);
+    assert!(!queue::holds(queue), "the CPU Signal left the work held");
+    wait_for_word(done, 7);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+}
+
+#[test]
+fn work_held_behind_a_title_store_runs_soon_with_no_call() {
+    let Some(_m) = bridge("work_held_behind_a_title_store_runs_soon_with_no_call") else { return };
+    let memory = Memory::new(1 << 16);
+    let flag = memory.at as u64;
+    let done = flag + 64;
+    let queue = memory.at as usize + 0x200;
+    for round in 1..=3u64 {
+        // D3D12_COMPARISON_FUNC_GREATER_EQUAL.
+        let wait = crate::hold::ValueWait { address: flag, bytes: 8, comparison: 7, reference: round, mask: u64::MAX };
+        queue::hold(queue, held_segment(vec![wait], done, round));
+        assert!(queue::holds(queue), "round {round}: nothing held behind the memory wait");
+        // SAFETY: a word of the test's own memory, as a title's CPU store.
+        unsafe { (flag as *mut u64).write_volatile(round) };
+        let start = Instant::now();
+        while queue::holds(queue) {
+            assert!(start.elapsed() < Duration::from_millis(20), "round {round}: held {:?} after the store", start.elapsed());
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        wait_for_word(done, round);
+    }
+}

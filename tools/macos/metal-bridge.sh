@@ -3328,17 +3328,22 @@ static NTSTATUS submit(void *p)
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
-        // - default (`pipeline`): `MTLDispatchTypeConcurrent` with an automatic
-        //   memory barrier whenever the compute pipeline changes (matching
-        //   per-pass ordering while allowing consecutive same-pipeline /
-        //   indirect compute dispatches to overlap across GPU cores).
+        // - default (`0`): `MTLDispatchTypeConcurrent`, ordered by the
+        //   title's own barriers only. Every barrier that orders anything
+        //   reaches the stream as one (UAV and aliasing barriers, transitions
+        //   from or to a write state, barrier groups; only read-to-read
+        //   transitions are dropped), and segments joined into one command
+        //   buffer are ordered by `step_barrier`, as D3D12 asks.
+        // - `pipeline`: also a memory barrier whenever the compute pipeline
+        //   changes, whether or not the title asked for one (each drains the
+        //   GPU; a title's frame of short dispatches spends much of its GPU
+        //   time in them).
         // - `1`: strict `MTLDispatchTypeSerial` (drains after every dispatch).
-        // - `0`: full `MTLDispatchTypeConcurrent` (only explicit barriers sync).
         static int serial_compute = -1;
         if (serial_compute < 0) {
             const char *v = getenv("MACBOX_METAL_SERIAL_COMPUTE");
-            if (!v || !v[0] || strcmp(v, "pipeline") == 0) serial_compute = 2;
-            else if (strcmp(v, "0") == 0) serial_compute = 0;
+            if (!v || !v[0] || strcmp(v, "0") == 0) serial_compute = 0;
+            else if (strcmp(v, "pipeline") == 0) serial_compute = 2;
             else serial_compute = 1;
         }
         static id<MTLDepthStencilState> default_depth = nil;

@@ -55,8 +55,27 @@ struct Jitter { header: Header, index: i32, phases: i32, x: *mut f32, y: *mut f3
 const NAME: &CStr = c"MacBox MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"MBoxScal");
 
+fn min_scale_for(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map_or(1.0, |v| v.min(3.0))
+}
+
+fn min_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| min_scale_for(std::env::var("MACBOX_FIDELITYFX_SCALE").ok().as_deref()))
+}
+
+fn ratio_for(quality: u32, min_scale: f32) -> Option<f32> {
+    [1.0f32, 1.5, 1.7, 2.0, 3.0]
+        .get(quality as usize)
+        .copied()
+        .map(|r| r.max(min_scale))
+}
+
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    ratio_for(quality, min_scale())
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -267,5 +286,9 @@ mod tests {
         let (jx0, jy0) = jitter_offset(0, 18, UpscaleMode::Temporal);
         assert!((jx0 - 0.0).abs() < 1e-6);
         assert!((jy0 - (1.0 / 3.0 - 0.5)).abs() < 1e-6);
+        assert_eq!(super::ratio_for(1, 1.0), Some(1.5));
+        assert_eq!(super::ratio_for(1, super::min_scale_for(Some("2.0"))), Some(2.0));
+        assert_eq!(super::ratio_for(3, super::min_scale_for(Some("2.0"))), Some(3.0));
+        assert_eq!(super::min_scale_for(Some("invalid")), 1.0);
     }
 }

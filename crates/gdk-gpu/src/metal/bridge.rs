@@ -43,7 +43,7 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
-    #[cfg(test)]
+    #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
 }
 
@@ -311,7 +311,7 @@ pub(crate) struct SamplerArgs {
 
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits
 /// for queued registrations and writes the shard if it changed.
-#[cfg(test)]
+#[cfg(all(test, macbox_dxc_metal))]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ArchiveStatsArgs {

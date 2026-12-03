@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, macbox_dxc_metal))]
+use bridge::ArchiveStatsArgs;
 #[cfg(test)]
-use bridge::{ArchiveStatsArgs, RegionArgs};
+use bridge::RegionArgs;
 use bridge::{
     Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
     WrapArgs,
@@ -394,7 +396,7 @@ impl Metal {
 
     /// The pipeline archive's counters; with `flush`, after queued
     /// registrations are in and the shard is written.
-    #[cfg(test)]
+    #[cfg(all(test, macbox_dxc_metal))]
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
@@ -526,6 +528,7 @@ impl Metal {
                 wrapped_mib = bytes >> 20,
                 wraps,
                 pipelines = ?crate::pipeline::metal::made(),
+                skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 "metal frame summary"

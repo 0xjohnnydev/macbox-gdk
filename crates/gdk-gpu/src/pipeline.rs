@@ -817,6 +817,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipeline uses skipped since the last call because the pipeline was still
+/// compiling when the per-frame wait budget expired.
+#[cfg(windows)]
+pub(crate) fn take_pending_skips() -> u64 {
+    make::take_pending_skips()
+}
+
 /// Pipeline backlog for callers outside the GPU layer: the frame line's
 /// "being made" count, one atomic load.
 #[cfg(windows)]

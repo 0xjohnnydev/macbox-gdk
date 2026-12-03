@@ -45,6 +45,10 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// First title frame on which a draw waited for this pipeline (`u64::MAX`
+    /// before any wait), so quiet-queue first-use waits do not repeat across
+    /// frames for multi-second outlier shaders.
+    first_wait_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -83,6 +87,7 @@ impl Pending {
             metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            first_wait_frame: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -217,40 +222,81 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Waiting allowed per title frame, over all threads.
 const BUDGET: Duration = Duration::from_millis(500);
 
-/// Tighter per-frame wait budget for non-screen graphics pipelines (mesh,
-/// material, particle, decal) during live gameplay (`frame >= 300`), so bursts
-/// of new combat shaders compile in the background instead of stalling the
-/// frame at 5 fps. Override with `MACBOX_GRAPHICS_BUDGET_MS`.
-fn graphics_budget() -> Duration {
-    static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
+/// Default live-gameplay (`frame >= 300`) wait budgets in ms when no explicit
+/// override is set:
+/// - Quiet/streaming first frame (`waiting <= BURST_QUEUE`): wait longer so
+///   single or small parallel batches of new pipelines finish in-frame instead
+///   of dropping geometry for one frame.
+/// - Compile burst (`waiting > BURST_QUEUE`) or subsequent frames of a slow
+///   outlier shader: fall back to the tight floor so gameplay stays responsive
+///   while background workers drain the queue.
+const GRAPHICS_QUIET_MS: u64 = 80;
+const COMPUTE_QUIET_MS: u64 = 100;
+const GRAPHICS_BURST_MS: u64 = 12;
+const COMPUTE_BURST_MS: u64 = 20;
+const BURST_QUEUE: u64 = 8;
+
+/// Optional user override for non-screen graphics pipelines during live
+/// gameplay (`MACBOX_GRAPHICS_BUDGET_MS`).
+fn graphics_budget_override() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
         std::env::var("MACBOX_GRAPHICS_BUDGET_MS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(12)
-    }))
+    })
 }
 
-/// Live-gameplay (`frame >= 300`) per-frame wait budget for compute pipelines,
-/// so fast/cached compute shaders finish synchronously while multi-hundred-ms
-/// newly encountered zone compute shaders compile on background workers instead
-/// of freezing the render thread for 500 ms. Override with `MACBOX_COMPUTE_BUDGET_MS`.
-fn compute_budget() -> Duration {
-    static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
+/// Optional user override for compute pipelines during live gameplay
+/// (`MACBOX_COMPUTE_BUDGET_MS`).
+fn compute_budget_override() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
         std::env::var("MACBOX_COMPUTE_BUDGET_MS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(20)
-    }))
+    })
+}
+
+/// Per-frame wait budget for a non-screen pipeline.
+fn live_budget(
+    graphics: bool,
+    frame: u64,
+    first_frame: bool,
+    waiting: u64,
+    override_ms: Option<u64>,
+) -> Duration {
+    if frame < 300 {
+        return BUDGET;
+    }
+    if let Some(ms) = override_ms {
+        return Duration::from_millis(ms);
+    }
+    let ms = if first_frame && waiting <= BURST_QUEUE {
+        if graphics { GRAPHICS_QUIET_MS } else { COMPUTE_QUIET_MS }
+    } else if graphics {
+        GRAPHICS_BURST_MS
+    } else {
+        COMPUTE_BURST_MS
+    };
+    Duration::from_millis(ms)
 }
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Uses skipped because the pipeline was still compiling when the frame's wait
+/// budget ran out (not refused or explicitly skipped via `MACBOX_SKIP_PIPELINES`).
+static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Pending-compile skips since the last call (for the frame summary).
+pub(crate) fn take_pending_skips() -> u64 {
+    PENDING_SKIPS.swap(0, Ordering::Relaxed)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -266,6 +312,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, true);
         wait(p, crate::frame::current());
+        if p.made.get().is_none() {
+            PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -334,11 +383,18 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let budget = if frame >= 300 {
-        if p.graphics.is_some() { graphics_budget() } else { compute_budget() }
-    } else {
-        BUDGET
+    let first_frame = match p.first_wait_frame.compare_exchange(
+        u64::MAX,
+        frame,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => true,
+        Err(prev) => prev == frame,
     };
+    let graphics = p.graphics.is_some();
+    let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
+    let budget = live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;
@@ -626,5 +682,47 @@ mod tests {
         assert!(matches!(cold.made.get(), Some(None)));
         assert!(matches!(warm.made.get(), Some(None)));
         assert!(shader.translated.get().is_none());
+    }
+
+    #[test]
+    fn adaptive_live_budget_waits_longer_on_quiet_first_use_and_drops_on_bursts_or_repeats() {
+        // Boot frames (< 300) always keep the 500 ms startup budget.
+        assert_eq!(live_budget(true, 100, true, 1, None), BUDGET);
+        assert_eq!(live_budget(false, 299, false, 50, Some(0)), BUDGET);
+        // Explicit user overrides always win during live gameplay.
+        assert_eq!(live_budget(true, 500, true, 1, Some(250)), Duration::from_millis(250));
+        assert_eq!(live_budget(true, 500, false, 50, Some(250)), Duration::from_millis(250));
+        assert_eq!(live_budget(false, 500, true, 1, Some(0)), Duration::ZERO);
+        // Quiet queue on a pipeline's first waited frame gets the higher budget.
+        assert_eq!(live_budget(true, 500, true, 1, None), Duration::from_millis(GRAPHICS_QUIET_MS));
+        assert_eq!(live_budget(true, 500, true, BURST_QUEUE, None), Duration::from_millis(GRAPHICS_QUIET_MS));
+        assert_eq!(live_budget(false, 500, true, BURST_QUEUE, None), Duration::from_millis(COMPUTE_QUIET_MS));
+        // Compile burst (> BURST_QUEUE) drops to the tight floor.
+        assert_eq!(live_budget(true, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
+        assert_eq!(live_budget(false, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+        // Subsequent frames of a still-compiling slow outlier drop to the tight floor.
+        assert_eq!(live_budget(true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
+        assert_eq!(live_budget(false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+    }
+
+    #[test]
+    fn skipped_shader_does_not_increment_pending_skips() {
+        let _ = take_pending_skips();
+        let hashes = crate::pipeline::parse_skip_hashes("fedcba9876543210");
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: "fedcba9876543210".into(),
+            #[cfg(windows)]
+            full_hash: [0; 32],
+            size: 0,
+            container: Mutex::new(Vec::new()),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+            options: None,
+            counted: OnceLock::new(),
+        });
+        let p = Arc::new(Pending::new(vec![shader], None, &hashes));
+        assert!(ready(&p).is_none());
+        assert_eq!(take_pending_skips(), 0);
     }
 }

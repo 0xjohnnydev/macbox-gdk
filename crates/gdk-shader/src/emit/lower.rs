@@ -140,6 +140,9 @@ pub(crate) struct Lowered {
     /// Written quad reads and quad swaps (`quad_swap`).
     #[cfg(test)]
     pub quad_calls: [usize; 2],
+    /// Written block indices of `dx.op.waveActiveBallot` calls.
+    #[cfg(test)]
+    pub wave_ballot_blocks: Vec<usize>,
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
@@ -493,6 +496,11 @@ struct Lower<'a> {
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: Map<Value, (V, V)>,
+    /// Single-half host-wave ballots for `EXEC` masks in `self.halves` (used by
+    /// intra-half cross-lane ops `dpp`, `ds_swizzle_b32`, `ds_bpermute_b32`,
+    /// `v_permlanex16_b32` so ballots run in `EXEC`'s defining block, never
+    /// inside a structurised branch).
+    half_ballots: Map<Value, V>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -1124,6 +1132,7 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: Map::default(),
+            half_ballots: Map::default(),
             balloting: Set::default(),
             def_block: p
                 .blocks
@@ -1976,6 +1985,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
                 .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            wave_ballot_blocks: self.s.m.written_call_blocks("dx.op.waveActiveBallot"),
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
                 loads: [
@@ -3854,6 +3865,50 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
+    /// `inst`'s `EXEC` as the current 32-lane host wave's ballot taken in the
+    /// block that writes it (for `self.halves`, where `dpp`, `ds_swizzle_b32`,
+    /// `ds_bpermute_b32`, and `v_permlanex16_b32` only ever index host lanes
+    /// `0..31` within the same half and need no cross-half exchange). Avoids
+    /// Apple Metal IR conversion folding in-branch `waveActiveBallot` to `true`
+    /// on wave64 compute shaders split into 32-lane halves.
+    fn exec_half_ballot(&mut self, inst: &Inst) -> Option<(V, V)> {
+        let lo = inst.read(Reg::S(EXEC))?;
+        if let Some(&word) = self.half_ballots.get(&lo) {
+            return Some((word, self.s.m.i32(0)));
+        }
+        let &m = self.x.st.masks.get(&lo)?;
+        let word = if !self.x.st.active.contains(&lo) {
+            let (x, y) = self.mask_number(lo).ok()?;
+            let lane = self.console_lane();
+            let half = self.s.m.i32(32);
+            let upper = self.s.m.cmp(self.cur, pred::IUGE, lane, half);
+            self.s.m.select(self.cur, upper, y, x)
+        } else {
+            let def = self.def_block.get(&lo).copied();
+            let at = match def {
+                None => self.s.entry,
+                Some(b) if b == self.cur_ir => self.cur,
+                Some(b) => self.tail[b]?,
+            };
+            if !self.balloting.insert(lo) {
+                return None;
+            }
+            let bit = self.boolean(m, at);
+            self.balloting.remove(&lo);
+            let bit = bit.ok()?;
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let r = self
+                .s
+                .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+            self.s.flags |= flags::WAVE_OPS;
+            let word = self.s.m.extract(at, r, 0);
+            self.half_ballots.insert(lo, word);
+            word
+        };
+        Some((word, self.s.m.i32(0)))
+    }
+
     /// Whether `src` is active under `inst`'s `EXEC` mask: the bit of the
     /// mask's ballot where it is written, else (`guard` for straight-line
     /// narrowing, plus the host wave's live lanes for branch-structurised
@@ -3876,12 +3931,15 @@ impl<'a> Lower<'a> {
             let picked = self.quad_pick(active_i32, src, pattern);
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
-        if !mesh_quad
-            && self.console_lanes
-            && !self.halves
-            && let Some((lo, hi)) = self.exec_ballot(inst)
-        {
-            return Some(self.lane_bit_of(c, src, lo, hi));
+        if !mesh_quad && self.console_lanes {
+            let exec = if self.halves {
+                self.exec_half_ballot(inst)
+            } else {
+                self.exec_ballot(inst)
+            };
+            if let Some((lo, hi)) = exec {
+                return Some(self.lane_bit_of(c, src, lo, hi));
+            }
         }
         let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
         let i32t = self.s.t.i32;
@@ -4031,8 +4089,12 @@ impl<'a> Lower<'a> {
                 within_half
             };
             let r = self.read_lane(x, lane);
-            let exec = if self.console_lanes && !self.halves {
-                self.exec_ballot(inst)
+            let exec = if self.console_lanes {
+                if self.halves {
+                    self.exec_half_ballot(inst)
+                } else {
+                    self.exec_ballot(inst)
+                }
             } else {
                 None
             };
@@ -7621,20 +7683,29 @@ impl<'a> Lower<'a> {
                 let row = self.s.m.bin(c, Bin::And, lane, row_mask);
                 let row = self.s.m.bin(c, Bin::Xor, row, sixteen);
                 let source = self.s.m.bin(c, Bin::Or, row, pick);
-                let value = self.read_lane(value, source);
 
                 // With FI clear, guest EXEC controls whether the source
                 // contributes. BOUND_CTRL selects zero or keeps the old dst.
-                if let Some(active) = guard.filter(|_| v.opsel & 1 == 0) {
-                    let src_active = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
-                    let src_active = self.read_lane(src_active, source);
-                    let zero = self.s.m.i32(0);
-                    let src_active = self.s.m.cmp(c, pred::NE, src_active, zero);
+                let src_active = if v.opsel & 1 == 0 {
+                    self.src_lane_active(inst, source, guard, false, None)
+                } else {
+                    None
+                };
+                let safe_source = match src_active {
+                    Some(ok) => self.s.m.select(c, ok, source, lane),
+                    None => source,
+                };
+                let value = self.read_lane(value, safe_source);
+                if let Some(src_active) = src_active {
                     if v.opsel & 2 != 0 {
+                        let zero = self.s.m.i32(0);
                         let value = self.s.m.select(c, src_active, value, zero);
                         return int(self, value);
                     }
-                    let write = self.s.m.bin(c, Bin::And, active, src_active);
+                    let write = match guard {
+                        Some(active) => self.s.m.bin(c, Bin::And, active, src_active),
+                        None => src_active,
+                    };
                     return self.write_i(inst, value, Some(write));
                 }
                 int(self, value)

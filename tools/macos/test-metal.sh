@@ -16,6 +16,12 @@ if [ -z "${WINE:-}" ]; then
 fi
 WINE=${WINE:-$(command -v wine || true)}
 [ -x "$WINE" ] || { echo "Set WINE to a Wine executable." >&2; exit 1; }
+# Wine runs each program as this loader; unsigned, MetalFX temporal cannot run.
+loader="$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"
+if [ -f "$loader" ] && ! codesign --verify "$loader" 2> /dev/null; then
+    echo "Wine's loader ($loader) has no valid code signature, so MetalFX temporal upscaling cannot run. Run ./setup.sh to sign it." >&2
+    exit 1
+fi
 resources="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources"
 MACBOX_MSC_LIB=${MACBOX_MSC_LIB:-$resources/libmetalirconverter.dylib}
 [ -f "$MACBOX_MSC_LIB" ] || { echo "Set MACBOX_MSC_LIB to the toolkit converter." >&2; exit 1; }
@@ -40,5 +46,13 @@ fi
 cat "$log"
 if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 67 passed; 0 failed; 0 ignored;' "$log"; then
     echo "The complete set of 67 Metal tests must run without skips." >&2
+    exit 1
+fi
+# The temporal tests pass on spatial too, and two frames are too few to reach
+# a GPU timeout, so check that the temporal scaler itself was made, that the
+# bridge didn't turn temporal off, and that the Neural Engine accepted this
+# process.
+if ! grep -q 'MetalFX temporal scaler created' "$log" || grep -q -e 'com.apple.appleneuralengine' -e 'MetalFX temporal upscaling is off' "$log"; then
+    echo "MetalFX temporal upscaling did not run cleanly: the temporal scaler was not made, the bridge turned temporal off, or the Neural Engine refused this process." >&2
     exit 1
 fi

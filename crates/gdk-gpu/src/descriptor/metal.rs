@@ -31,7 +31,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualQuery,
+};
 
 use super::{VIEW_TAG, View, view_at};
 use crate::metal::pages::{self, Ours, Table};
@@ -1930,6 +1933,36 @@ fn shadow_typed_view(
     Ok(id)
 }
 
+/// Queries the Windows VM state and protection at `address` for rare
+/// refusal diagnostics (never called on the hot path). Direct-mapped Metal
+/// physical reservations are backed by committed placeholder memory in Wine,
+/// so an unwrapped address inside one is reported as `unmapped_phys_res`
+/// rather than `commit`.
+fn vm_state_at(address: u64) -> (&'static str, u32) {
+    if crate::watch::metal_physical_reservation_end(address as usize).is_some() {
+        return ("unmapped_phys_res", 0);
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `VirtualQuery` queries the OS virtual-memory table without reading `address`.
+    let ok = unsafe {
+        VirtualQuery(
+            address as *const std::ffi::c_void,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if ok == 0 {
+        return ("query_failed", 0);
+    }
+    let state = match mbi.State {
+        MEM_COMMIT => "commit",
+        MEM_RESERVE => "reserve",
+        MEM_FREE => "free",
+        _ => "other",
+    };
+    (state, mbi.Protect)
+}
+
 /// A texture buffer for a typed view of `size` bytes of title memory at
 /// `address` in DXGI format `dxgi`: its resource id. Widens `RGB32` SRVs
 /// (`dxgi=6/7/8`) to `RGBA32`, clamps to the available contiguous wrap prefix,
@@ -1957,6 +1990,7 @@ fn typed_view(
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
                 let (below, above) = crate::metal::memory::wrap_neighbours(address as usize);
+                let (vm_state, vm_protect) = vm_state_at(address);
                 let fmt = |n: Option<crate::metal::memory::Neighbour>| {
                     n.map_or_else(|| "none".to_owned(), |n| format!("base={:#x} size={:#x} distance={:#x}", n.base, n.len, n.distance))
                 };
@@ -1964,6 +1998,8 @@ fn typed_view(
                     address = format_args!("{address:#x}"),
                     size,
                     dxgi,
+                    vm_state,
+                    vm_protect = format_args!("{vm_protect:#x}"),
                     wrap_below = %fmt(below),
                     wrap_above = %fmt(above),
                     "metal: a typed view outside any wrap"
@@ -2788,5 +2824,23 @@ mod tests {
             m.release(v.handle);
         }
         m.release(b.handle);
+    }
+
+    #[test]
+    fn vm_state_at_reports_commit_reserve_and_free() {
+        // SAFETY: reserves a 64 KiB page range owned by this test, commits it, then releases it.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!p.is_null());
+            assert_eq!(vm_state_at(p as u64).0, "reserve");
+            let c = VirtualAlloc(p, 1 << 16, MEM_COMMIT, PAGE_READWRITE);
+            assert_eq!(c, p);
+            assert_eq!(vm_state_at(p as u64), ("commit", PAGE_READWRITE));
+            crate::watch::metal_physical_reserved(p as usize, 1 << 16);
+            assert_eq!(vm_state_at(p as u64), ("unmapped_phys_res", 0));
+            crate::watch::metal_physical_released(p as usize);
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+            assert_eq!(vm_state_at(p as u64).0, "free");
+        }
     }
 }

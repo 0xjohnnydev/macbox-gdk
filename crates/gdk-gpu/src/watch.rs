@@ -910,7 +910,7 @@ pub(crate) fn metal_physical_released(base: usize) {
     METAL_PHYSICAL_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
 }
 
-fn metal_physical_reservation_end(at: usize) -> Option<usize> {
+pub(crate) fn metal_physical_reservation_end(at: usize) -> Option<usize> {
     let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
     map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end))
 }

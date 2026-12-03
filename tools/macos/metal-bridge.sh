@@ -149,6 +149,8 @@ static BOOL external_cache_path(NSString *path)
     return YES;
 }
 
+static uint64_t ir_compat_flags(void);
+
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -165,7 +167,7 @@ static void init_cache(void)
     buf[o] = 0;
     if (raw[i] || buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%llx", gpu_family, (unsigned long long)ir_compat_flags()];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -1371,6 +1373,23 @@ static int fast_ir_mode(void)
     return mode;
 }
 
+static uint64_t ir_compat_flags(void)
+{
+    int family = gpu_family;
+    int fast = fast_ir_mode();
+    // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
+    // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
+    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
+    // Bit 0x100 is omitted on Apple 8/9 GPUs where it causes flat-colour panels
+    // and zeroed deferred lighting/sky HDR outputs.
+    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
+    if (family < 1010) flags |= 8 | 32;
+    if (family < 1008) flags |= 0x100;
+    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
+    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    return flags;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
@@ -1379,13 +1398,7 @@ static void configure(IRCompiler *compiler)
     int family = gpu_family;
     int fast = fast_ir_mode();
     int yield = (fast == 0) && (family == 1009 || family == 1010);
-    // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
-    // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
-    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
-    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
-    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    uint64_t flags = ir_compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -1436,6 +1449,8 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+    uint64_t flags = ir_compat_flags();
+    CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {
         uint32_t fv = (uint32_t)fast;

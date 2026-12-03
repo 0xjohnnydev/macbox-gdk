@@ -19,11 +19,23 @@ check the original timer counts on an unpatched CrossOver 26.3.0 runtime.
 
 ## Running a GDK Executable
 
-`tools/macos/run.sh` defaults to `MACBOX_GPU=metal`, builds `target/metal` automatically if missing or outdated, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:
+`tools/macos/run.sh` defaults to `MACBOX_GPU=metal` across unified-memory Apple Silicon Macs, selecting `MACBOX_FIDELITYFX_METALFX=spatial` on Macs under 20 GiB to reduce working-set usage (set `MACBOX_GPU=d3d12` explicitly for D3DMetal, which enables conservative host-texture eviction defaults on machines under 20 GiB). The launcher builds `target/metal` automatically when the native backend is selected, wires `MACBOX_METAL_DLL`, `MACBOX_MSC_LIB`, `WINEDLLPATH`, and `MACBOX_METAL_CACHE`, sets Apple Silicon RDNA2/D3D12.X compatibility defaults, keeps the default Wine prefix outside the repository (`~/Library/Caches/macbox-gdk/wineprefix`), and converts POSIX `/...` paths in arguments and `MACBOX_*` variables to Wine `Z:\...` paths:
 
 ```bash
-# Default (Series S profile, native Metal)
+# Interactive native macOS launcher UI (hardware probe, engine & preset selector)
+tools/macos/run.sh --ui
+
+# Native Apple Silicon GPU / MetalFX / D3DMetal diagnostics
+tools/macos/run.sh --doctor
+
+# Default (Series S profile, native Metal + MetalFX)
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
+
+# Smooth preset for < 20 GiB Apple Silicon Macs (720p + spatial MetalFX 1.5x + mip cap + FG)
+tools/macos/run.sh --preset smooth --clean-wine run --execute /path/to/your/gdk-title/your_title.exe
+
+# Apple Game Porting Toolkit (D3DMetal) backend with HUD enabled
+tools/macos/run.sh --backend gptk --hud on run --execute /path/to/your/gdk-title/your_title.exe
 
 # Series X profile
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
@@ -42,6 +54,9 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | Variable | Effect |
 |---|---|
 | `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
+| `MACBOX_ALIAS_BUFFERS=0` | Keep title buffers on the copy path instead of sharing them with host buffers (the low-memory D3DMetal default) |
+| `MACBOX_TEXTURE_TRIM=1` | Let the D3DMetal host texture cache trim under unified-memory pressure |
+| `MACBOX_GPU_BUDGET_MB=<mb>` | Set the D3DMetal host-texture budget; the low-memory launcher default is `4096` |
 | `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
 | `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
 | `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
@@ -50,7 +65,11 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_NMT_PAGES=<rules>` | Fewer guarded pages via staged copy tracking: `count`, `copies`, `views`, `heaps` (picture risk), or `1` = `count,copies,views`. `tools/macos/run.sh` defaults to `1` with fault tracking on (macOS 27+) and the Metal backend; `0`/`off` guards everything as before |
 | `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the native MetalFX stand-in and run the title's own FidelityFX binaries (`DeserializeComputePipelineStateX` currently returns `E_NOTIMPL`; use `MACBOX_FIDELITYFX_METALFX` to choose the upscaler mode) |
 | `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the MetalFX upscaler backend (`temporal` default: `MTLFXTemporalScaler` with Halton jitter; `spatial`: `MTLFXSpatialScaler`; `bilinear`: compute fallback). Temporal needs Wine's loader to have a valid code signature, which `setup.sh` gives it. Without one the bridge uses the spatial scaler and says why, but the title still jitters its frames for temporal, so the image shimmers until `./setup.sh` is run or `spatial` is set |
+| `MACBOX_FIDELITYFX_SCALE=<1.0..3.0>` | Optional minimum upscaling ratio floor applied across FidelityFX presets |
 | `MACBOX_METALFX_SHARPNESS=<0..1>` | Optional perceptual RCAS post-upscale sharpening strength (default `0`, or title-requested sharpness when non-zero) |
+| `MACBOX_METALFX_FG=0\|1` | Opt-in MetalFX Frame Interpolation (`MTLFXFrameInterpolator`) on macOS 26+ Apple Silicon GPUs |
+| `MACBOX_METAL_MIP_CAP=0\|1` | Skip mip 0 (and mip 1 at `>= 2048px`) on read-only mipmapped BC2D world SRVs to reduce working set and detile overhead (auto-enabled below 18 GiB working set; set `0` to force full mips) |
+| `MACBOX_METAL_VSYNC=0\|1` | Explicitly set `CAMetalLayer.displaySyncEnabled` when provided |
 | `MACBOX_METAL_STRETCH=1` | Stretch presented frame to fill the drawable instead of aspect-preserving letterboxing |
 | `MACBOX_METAL_RETINA=0` | Keep the Metal layer at scale 1 instead of the window's screen scale (by default the drawable matches the window's pixels on Retina displays, so the picture is not upscaled again by the system) |
 | `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled compute pipelines (adaptive default: `100` ms on first use when `<= 8` pipelines are queued, dropping to `20` ms during bursts or on repeat frames; setting this fixes an exact budget) |

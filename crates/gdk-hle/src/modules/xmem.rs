@@ -1154,12 +1154,15 @@ pub extern "system" fn XMemMapPhysicalPages(
         let to = |k: usize| physical.pages.get(&pages[k]).map(|s| s.key(0));
         gdk_gpu::physical_tally_call(&physical.views, Slice::key, base, n, to)
     });
-    let direct_overwrite = !pages.is_null()
-        && in_direct_reservation(base, n * PAGE)
-        && unsafe { std::slice::from_raw_parts(pages, n) }
+    let direct_overwrite = if !pages.is_null() && in_direct_reservation(base, n * PAGE) {
+        // SAFETY: the title passes `n` page numbers (`pages` was just checked non-null).
+        unsafe { std::slice::from_raw_parts(pages, n) }
             .iter()
-            .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
-    unmap(&mut physical, base, n * PAGE, !direct_overwrite);
+            .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()))
+    } else {
+        false
+    };
+    unmap(&mut physical, base, n * PAGE, !direct_overwrite, !direct_overwrite);
     if pages.is_null() {
         if let Some(tally) = tally {
             gdk_gpu::physical_pages_changed(tally);
@@ -1168,10 +1171,21 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    let mut batched_aliased: Option<Vec<(usize, Vec<usize>)>> = direct_overwrite.then(Vec::new);
     let mut i = 0;
     while i < n {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+            if direct_overwrite {
+                // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
+                unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
+                gdk_gpu::title_memory_remapped(base, n * PAGE);
+                if let Some(aliased) = batched_aliased.as_deref()
+                    && !aliased.is_empty()
+                {
+                    gdk_gpu::title_memory_aliased_many(aliased);
+                }
+            }
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
@@ -1184,14 +1198,32 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        if !map_with_batch(
+            &mut physical,
+            base + i * PAGE,
+            run * PAGE,
+            first,
+            batched_aliased.as_mut(),
+        ) {
             if direct_overwrite {
                 // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
                 unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
+                gdk_gpu::title_memory_remapped(base, n * PAGE);
+                if let Some(aliased) = batched_aliased.as_deref()
+                    && !aliased.is_empty()
+                {
+                    gdk_gpu::title_memory_aliased_many(aliased);
+                }
             }
             return std::ptr::null_mut();
         }
         i += run;
+    }
+    if let Some(aliased) = batched_aliased {
+        gdk_gpu::title_memory_remapped(base, n * PAGE);
+        if !aliased.is_empty() {
+            gdk_gpu::title_memory_aliased_many(&aliased);
+        }
     }
     if let Some(tally) = tally {
         gdk_gpu::physical_pages_changed(tally);
@@ -1312,18 +1344,31 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
         direct_overwrite = all_valid && all_metal;
     }
-    unmap(&mut physical, to, len, !direct_overwrite);
+    unmap(&mut physical, to, len, !direct_overwrite, !direct_overwrite);
     if from != 0 {
+        let mut batched_aliased: Option<Vec<(usize, Vec<usize>)>> = direct_overwrite.then(Vec::new);
         let mut off = 0;
         for (run_len, slice) in source_runs {
-            if !map(&mut physical, to + off, run_len, slice) {
+            if !map_with_batch(&mut physical, to + off, run_len, slice, batched_aliased.as_mut()) {
                 if direct_overwrite {
                     // SAFETY: caller owns direct reservation `[to + off, to + len)`.
                     unsafe { gdk_gpu::metal_detach_view(to + off, len - off) };
+                    gdk_gpu::title_memory_remapped(to, len);
+                    if let Some(aliased) = batched_aliased.as_deref()
+                        && !aliased.is_empty()
+                    {
+                        gdk_gpu::title_memory_aliased_many(aliased);
+                    }
                 }
                 return false;
             }
             off += run_len;
+        }
+        if let Some(aliased) = batched_aliased {
+            gdk_gpu::title_memory_remapped(to, len);
+            if !aliased.is_empty() {
+                gdk_gpu::title_memory_aliased_many(&aliased);
+            }
         }
         if off < len {
             return false;
@@ -1371,6 +1416,19 @@ fn shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    map_with_batch(physical, base, len, slice, None)
+}
+
+/// Maps `slice` over `[base, base + len)`. When `batched_aliased` is `Some`,
+/// defers `title_memory_remapped` and `title_memory_aliased_many` to the
+/// caller so a contiguous multi-run mapping issues one coalesced watch update.
+fn map_with_batch(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    slice: Slice,
+    mut batched_aliased: Option<&mut Vec<(usize, Vec<usize>)>>,
+) -> bool {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
     // Wait only if any of these exact physical pages was unmapped from a Metal
@@ -1477,14 +1535,21 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
-    gdk_gpu::title_memory_remapped(base, len);
+    if batched_aliased.is_none() {
+        gdk_gpu::title_memory_remapped(base, len);
+    }
     // mac: stage 2's counts of pages at two or more addresses, if kept.
     let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
-    let mut aliased: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut local_aliased: Vec<(usize, Vec<usize>)> = Vec::new();
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         if !shown.is_empty() {
-            aliased.push((base + k * PAGE, shown.clone()));
+            let entry = (base + k * PAGE, shown.clone());
+            if let Some(batch) = batched_aliased.as_deref_mut() {
+                batch.push(entry);
+            } else {
+                local_aliased.push(entry);
+            }
         }
         shown.push(base + k * PAGE);
         if counting {
@@ -1493,8 +1558,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         }
     }
     // Pages shown elsewhere already: guarded here too if they are there (batched).
-    if !aliased.is_empty() {
-        gdk_gpu::title_memory_aliased_many(&aliased);
+    if batched_aliased.is_none() && !local_aliased.is_empty() {
+        gdk_gpu::title_memory_aliased_many(&local_aliased);
     }
     if counting {
         gdk_gpu::physical_shown_changed(twice);
@@ -1647,8 +1712,10 @@ fn refusal_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it. Returns the highest Metal GPU serial still
-/// referencing an unmapped physical view (or 0 if none).
-fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 {
+/// referencing an unmapped physical view (or 0 if none). When `notify_remap`
+/// is false on direct Metal overwrites, the caller issues one coalesced
+/// `title_memory_remapped` covering `[base, base + len)` after remapping.
+fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_remap: bool) -> u64 {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -1683,6 +1750,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
     if let Some(serial) = batch_wait_serial {
         max_wait_serial = max_wait_serial.max(serial);
     }
+    let mut direct_remapped: Vec<(usize, usize)> = Vec::new();
     for (at, size, slice) in views {
         if let Some(metal) = &slice.section.metal
             && in_direct_reservation(at, size)
@@ -1723,7 +1791,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
                 unsafe { gdk_gpu::metal_detach_view(lo, hi - lo) };
             }
-            gdk_gpu::title_memory_remapped(lo, hi - lo);
+            if notify_remap && hi > lo {
+                match direct_remapped.last_mut() {
+                    Some((_, last_hi)) if *last_hi == lo => *last_hi = hi,
+                    _ => direct_remapped.push((lo, hi)),
+                }
+            }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {
                 let left_len = lo - at;
@@ -1828,6 +1901,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool) -> u64 
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
     }
+    for (lo, hi) in direct_remapped {
+        gdk_gpu::title_memory_remapped(lo, hi - lo);
+    }
     max_wait_serial
 }
 
@@ -1922,7 +1998,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             None
         };
         if let Some((lo, len)) = range {
-            let wait_serial = unmap(&mut physical(), lo, len, true);
+            let wait_serial = unmap(&mut physical(), lo, len, true, true);
             if wait_serial != 0 {
                 gdk_gpu::metal_wait_serial(wait_serial);
             }
@@ -1937,7 +2013,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
                 .get(&(address as usize))
                 .map(|&end| end.saturating_sub(address as usize));
             if let Some(res_len) = res_len {
-                let wait_serial = unmap(&mut physical(), address as usize, res_len, false);
+                let wait_serial = unmap(&mut physical(), address as usize, res_len, false, true);
                 let _ = take_direct_reservation(address as usize);
                 gdk_gpu::metal_physical_released(address as usize);
                 if wait_serial != 0 {

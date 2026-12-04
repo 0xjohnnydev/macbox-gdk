@@ -69,7 +69,7 @@ static UNMAP_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// (only segments with a clipped root view or miss care).
 static GROW_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-const REMOVED_RING_LEN: usize = 512;
+const REMOVED_RING_LEN: usize = 8192;
 
 struct RemovedRing {
     epoch: u64,

@@ -190,7 +190,11 @@ fn held() -> std::sync::MutexGuard<'static, Holding> {
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
     #[cfg(windows)]
-    pump(&mut held(), why);
+    if crate::metal::on() {
+        crate::metal::queue::run_ready();
+    } else {
+        pump(&mut held(), why);
+    }
     #[cfg(not(windows))]
     let _ = why;
 }
@@ -199,7 +203,9 @@ pub(crate) fn pump_held(why: Why) {
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
     #[cfg(windows)]
-    if let Ok(mut held) = HELD.try_lock() {
+    if crate::metal::on() {
+        crate::metal::queue::run_ready_if_free();
+    } else if let Ok(mut held) = HELD.try_lock() {
         pump(&mut held, why);
     }
     #[cfg(not(windows))]
@@ -905,7 +911,6 @@ extern "system" fn present(
     log_planes(frame, planes, &found, shown);
     #[cfg(windows)]
     if crate::metal::on() {
-        crate::metal::queue::run_ready();
         let plane = |i: usize| found.get(i).and_then(|p| p.first()).copied();
         let size = plane(shown)
             .and_then(crate::resource::texture_kind)

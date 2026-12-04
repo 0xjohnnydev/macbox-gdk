@@ -432,8 +432,9 @@ pub(crate) fn debug_stats() -> String {
 /// Textures a heap views: brought up to date before the frame's first
 /// submission ([`refresh_viewed`]).
 static VIEWED: RwLock<Vec<Arc<MetalTexture>>> = RwLock::new(Vec::new());
-/// Newly bound CPU-fed textures that have not been uploaded yet, so a mid-frame
-/// `sync_heaps` uploads them before the submission that first references them.
+/// Newly bound CPU-fed textures that have not been uploaded yet, or whose
+/// memory may have changed since ([`add_slot`]), so a mid-frame `sync_heaps`
+/// uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
@@ -463,22 +464,51 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
 }
 
 /// Records that a live descriptor-heap slot now views `t` (and lists `t` in
-/// [`VIEWED`] once if it is CPU-fed).
-pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
-    if !t.target {
-        let f = crate::frame::current();
-        if t.last_used.load(Ordering::Relaxed) != f {
-            t.last_used.store(f, Ordering::Relaxed);
-        }
-        t.live_slots.fetch_add(1, Ordering::Relaxed);
-        if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::Relaxed) {
-            VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        }
-        if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
-            UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-            HAS_UNTRIED.store(true, Ordering::Release);
-        }
+/// [`VIEWED`] once if it is CPU-fed). A copy never uploaded, or whose memory
+/// was written or went unwatched since its upload (while no slot viewed it,
+/// the frame's first pass passed it over), is uploaded before the next
+/// submission. Whether the slot waits for an upload ([`queue_upload`]).
+pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
+    if t.target {
+        return false;
     }
+    let f = crate::frame::current();
+    if t.last_used.load(Ordering::Relaxed) != f {
+        t.last_used.store(f, Ordering::Relaxed);
+    }
+    t.live_slots.fetch_add(1, Ordering::Relaxed);
+    if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::Relaxed) {
+        VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+    }
+    queue_upload(t)
+}
+
+/// Queues the upload of a CPU-fed copy never uploaded, or whose memory was
+/// written or went unwatched since, for before the next submission. Whether
+/// a slot viewing it now waits for an upload: that one, or that of mips a
+/// view newly takes ([`note_viewed_mip`]).
+pub(crate) fn queue_upload(t: &Arc<MetalTexture>) -> bool {
+    if t.target || t.gpu_written.load(Ordering::Relaxed) {
+        return false;
+    }
+    let tried = t.tried.load(Ordering::Relaxed);
+    let stale = tried
+        && match t.tracked_state.load(Ordering::Acquire) {
+            0 => true,
+            1 => {
+                let bit = t.tracked_bit.load(Ordering::Relaxed);
+                bit == u32::MAX || !crate::watch::clean_bit(Some(bit))
+            }
+            _ => false,
+        };
+    if stale {
+        t.checked.store(u64::MAX, Ordering::Relaxed);
+    }
+    if stale || !tried {
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+    }
+    stale || !tried || t.needs_mip_upload.load(Ordering::Acquire)
 }
 
 /// Records that a live descriptor-heap slot stopped viewing `t`.
@@ -734,8 +764,16 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
     work
 }
 
-/// Uploads any newly bound CPU-fed textures queued by mid-frame `sync_heaps`
-/// that have not been tried yet in `frame`.
+/// Copies bound again mid-frame while their memory may have changed since
+/// their upload, since the last [`take_stale_binds`].
+static STALE_BINDS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_stale_binds() -> u64 {
+    STALE_BINDS.swap(0, Ordering::Relaxed)
+}
+
+/// Uploads what changed of the CPU-fed textures mid-frame `sync_heaps` bound
+/// and queued ([`add_slot`]).
 pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         return Vec::new();
@@ -744,13 +782,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
-    let filtered: Vec<Arc<MetalTexture>> = todo
-        .into_iter()
-        .filter(|t| {
-            (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
-                && !t.gpu_written.load(Ordering::Relaxed)
-        })
-        .collect();
+    let filtered: Vec<Arc<MetalTexture>> = todo.into_iter().filter(|t| !t.gpu_written.load(Ordering::Relaxed)).collect();
+    let stale = filtered
+        .iter()
+        .filter(|t| t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire))
+        .count();
+    STALE_BINDS.fetch_add(stale as u64, Ordering::Relaxed);
     if filtered.is_empty() {
         return Vec::new();
     }
@@ -887,6 +924,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         if let Some(t0) = t_det {
             UP_DETACH_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+    }
+    for t in &todo {
+        t.checked.store(u64::MAX, Ordering::Relaxed);
     }
     let work = take_dirty_batch(frame, todo, timed, true);
     if timed && !work.is_empty() {
@@ -1255,6 +1295,10 @@ pub(crate) fn note_target(t: &MetalTexture) {
 /// per-upload `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
 const CHUNK_BYTES: usize = 8 << 20;
 const MAX_POOLED_CHUNKS: usize = 32;
+/// [`stage`]'s chunks: late entries take a few KiB a submission, and an
+/// 8 MiB chunk each emptied the pool into new shared heaps.
+const SMALL_CHUNK_BYTES: usize = 64 << 10;
+const MAX_POOLED_SMALL: usize = 256;
 
 struct RawChunk {
     at: *mut u8,
@@ -1271,6 +1315,16 @@ unsafe impl Send for RawChunk {}
 unsafe impl Sync for RawChunk {}
 
 static FREE_CHUNKS: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
+static FREE_SMALL: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
+
+/// The free pool chunks of `len` bytes return to, and its size limit.
+fn pool(len: usize) -> Option<(&'static Mutex<Vec<RawChunk>>, usize)> {
+    match len {
+        CHUNK_BYTES => Some((&FREE_CHUNKS, MAX_POOLED_CHUNKS)),
+        SMALL_CHUNK_BYTES => Some((&FREE_SMALL, MAX_POOLED_SMALL)),
+        _ => None,
+    }
+}
 
 struct StagingChunk {
     raw: Option<RawChunk>,
@@ -1278,14 +1332,15 @@ struct StagingChunk {
 
 impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<Self> {
-        let size = if min_bytes <= CHUNK_BYTES {
-            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                return Some(Self { raw: Some(raw) });
-            }
-            CHUNK_BYTES
-        } else {
-            min_bytes.next_multiple_of(1 << 16)
-        };
+        Self::sized(if min_bytes <= CHUNK_BYTES { CHUNK_BYTES } else { min_bytes.next_multiple_of(1 << 16) })
+    }
+
+    fn sized(size: usize) -> Option<Self> {
+        if let Some((free, _)) = pool(size)
+            && let Some(raw) = free.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            return Some(Self { raw: Some(raw) });
+        }
         let m = super::metal()?;
         if let Some(b) = m.new_buffer_unzeroed(size) {
             return Some(Self {
@@ -1313,9 +1368,9 @@ impl StagingChunk {
 impl Drop for StagingChunk {
     fn drop(&mut self) {
         let Some(raw) = self.raw.take() else { return };
-        if raw.len == CHUNK_BYTES {
-            let mut pool = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < MAX_POOLED_CHUNKS {
+        if let Some((free, max)) = pool(raw.len) {
+            let mut pool = free.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < max {
                 pool.push(raw);
                 return;
             }
@@ -1371,7 +1426,7 @@ impl StagingBatch {
                 self.done.push(chunk);
             }
         }
-        (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
+        (!self.done.is_empty()).then_some(Staging { _chunks: self.done, _late: None })
     }
 }
 
@@ -1380,12 +1435,27 @@ impl StagingBatch {
 /// GPU copied from it.
 pub(crate) struct Staging {
     _chunks: Vec<StagingChunk>,
+    _late: Option<crate::descriptor::metal::Published>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
+
+/// `bytes` of staging memory for the GPU to read from.
+pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
+    let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
+    let raw = chunk.raw();
+    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None }))
+}
+
+impl Staging {
+    /// Keeps `late` until the GPU ran what reads this memory.
+    pub(crate) fn keep(&mut self, late: crate::descriptor::metal::Published) {
+        self._late = Some(late);
+    }
+}
 
 thread_local! {
     /// Reusable tiled-read scratch buffer to avoid allocating/zeroing per texture.
@@ -2394,5 +2464,72 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn a_copy_bound_again_after_its_memory_changed_is_uploaded_before_the_next_submission() {
+        let name = "a_copy_bound_again_after_its_memory_changed_is_uploaded_before_the_next_submission";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const RGBA8_UNORM: u32 = 28;
+        const LEN: usize = 64 * 64 * 4;
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, RGBA8_UNORM, 1)).expect("desc");
+        // SAFETY: a fresh write-watched allocation of ours, as the runtime's pools are.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }
+            .cast::<u8>();
+        assert!(!mem.is_null());
+        // SAFETY: inside `mem`; written below only while nothing guards it.
+        let texels = unsafe { std::slice::from_raw_parts_mut(mem, LEN) };
+        texels.fill(0x11);
+        let tex = Arc::new(make(mem as usize, &desc, 0).expect("Metal texture"));
+        assert!(add_slot(&tex), "a slot viewing a copy never uploaded waits for its upload");
+        let read_back = |stream: &mut Stream| -> Vec<u8> {
+            // SAFETY: a fresh allocation of ours.
+            let out = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!out.is_null());
+            let w = m.wrap(out, 1 << 16).expect("wrap");
+            stream.download(tex.handle, 0, 0, [0; 3], [64, 64, 1], w.handle, 0, 256, 256 * 64);
+            let serial = m.submit(stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            // SAFETY: the GPU is done with it.
+            let bytes = unsafe { std::slice::from_raw_parts(out, LEN) }.to_vec();
+            m.release(w.handle);
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) };
+            bytes
+        };
+        let frame = 1 << 40;
+        let mut stream = Stream::default();
+        let staging = refresh_viewed(frame, &mut stream);
+        assert_eq!(read_back(&mut stream), vec![0x11; LEN], "the frame's first pass uploads");
+        drop(staging);
+        assert_eq!(tex.tracked_state.load(Ordering::Relaxed), 1, "write-watched memory is tracked");
+        remove_slot(&tex);
+        assert!(!add_slot(&tex), "nor one viewing an unchanged copy");
+        for (value, unwatched) in [(0x22, false), (0x33, true)] {
+            remove_slot(&tex);
+            if unwatched {
+                drop(tex.take_tracked());
+            }
+            {
+                let _writing = crate::watch::writing(mem as usize, LEN);
+                texels.fill(value);
+            }
+            assert!(add_slot(&tex), "one viewing a copy whose memory changed does (unwatched: {unwatched})");
+            let mut stream = Stream::default();
+            let staging = refresh_untried(frame, &mut stream);
+            assert_eq!(read_back(&mut stream), vec![value; LEN], "bound again in the same frame (unwatched: {unwatched})");
+            drop(staging);
+        }
+        assert_eq!(m.errors(), 0);
+        remove_slot(&tex);
+        VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|t| !Arc::ptr_eq(t, &tex));
+        drop(tex.take_tracked());
+        drop(tex);
+        // SAFETY: ours, no tracker holds it any more.
+        unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
     }
 }

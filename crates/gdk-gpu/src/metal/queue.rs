@@ -612,7 +612,7 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() {
+    if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() {
         return;
     }
     if super::metal().is_none() {
@@ -620,11 +620,12 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let staging = if full {
+    let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {
@@ -694,6 +695,11 @@ fn workers() {
                         }
                     }
                     let first = q.pop_front().unwrap();
+                    // `execute` enqueues its batch right after its uploads: wait
+                    // for it rather than commit the uploads alone.
+                    if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty() {
+                        q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+                    }
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
                     // and coalesce back-to-back queued non-empty Batches up to 56k words so
                     // steady-state CB count stays low while an idle queue still commits immediately.

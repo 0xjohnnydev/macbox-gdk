@@ -527,6 +527,8 @@ impl Metal {
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
+                stale_binds = texture::take_stale_binds(),
+                late_entries = crate::descriptor::metal::take_late_writes(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
                 dropped = ?crate::list::metal::dropped(),

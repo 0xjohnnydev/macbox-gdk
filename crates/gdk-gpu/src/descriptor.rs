@@ -316,12 +316,36 @@ static METAL_SYNC_SCAN_SLOTS: AtomicU64 = AtomicU64::new(0);
 static METAL_SYNC_CHANGED_SLOTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static METAL_SYNC_CHANGED_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_SYNC_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 #[cfg(windows)]
 pub(crate) fn note_metal_sync_detail(scanned: u64, changed: u64, changed_ns: u64) {
     METAL_SYNC_SCAN_SLOTS.fetch_add(scanned, Ordering::Relaxed);
     METAL_SYNC_CHANGED_SLOTS.fetch_add(changed, Ordering::Relaxed);
     METAL_SYNC_CHANGED_NS.fetch_add(changed_ns, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub(crate) fn note_metal_sync_kinds(clr: u64, cbv: u64, plc: u64, vhit: u64, phit: u64, miss: u64) {
+    if clr > 0 {
+        METAL_SYNC_KINDS[0].fetch_add(clr, Ordering::Relaxed);
+    }
+    if cbv > 0 {
+        METAL_SYNC_KINDS[1].fetch_add(cbv, Ordering::Relaxed);
+    }
+    if plc > 0 {
+        METAL_SYNC_KINDS[2].fetch_add(plc, Ordering::Relaxed);
+    }
+    if vhit > 0 {
+        METAL_SYNC_KINDS[3].fetch_add(vhit, Ordering::Relaxed);
+    }
+    if phit > 0 {
+        METAL_SYNC_KINDS[4].fetch_add(phit, Ordering::Relaxed);
+    }
+    if miss > 0 {
+        METAL_SYNC_KINDS[5].fetch_add(miss, Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -336,8 +360,10 @@ pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
     let forgot = METAL_SYNC_FORGOT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
     let scan_slots = METAL_SYNC_SCAN_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let changed_slots = METAL_SYNC_CHANGED_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
+    let [clr, cbv, plc, vhit, phit, miss] =
+        METAL_SYNC_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
     format!(
-        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
+        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
     )
 }
 
@@ -1384,29 +1410,35 @@ pub(crate) fn views_forgot() -> u64 {
 /// The title released `resource`: the views naming it go stale.
 #[cfg(any(windows, test))]
 pub(crate) fn forget(resource: usize) {
-    let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    let mut removed = false;
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    let mut freed = Vec::new();
+    {
+        let mut views = views_write();
+        let Some(entries) = views.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            let (view, generation) = views.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            views.index.remove(&view);
+            // mac: below the bits that say a record is no table entry
+            // (`inline::GENERATIONS`; a billion releases of one entry away).
+            views.list[i as usize].1 = (generation.wrapping_add(1) & inline::GENERATIONS).max(1);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            views.free.push(i);
+            freed.push(i);
         }
-        views.index.remove(&view);
-        // mac: below the bits that say a record is no table entry
-        // (`inline::GENERATIONS`; a billion releases of one entry away).
-        views.list[i as usize].1 = (generation.wrapping_add(1) & inline::GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        removed = true;
+        if !freed.is_empty() {
+            VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
-    if removed {
-        VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    #[cfg(windows)]
+    if !freed.is_empty() {
+        metal::forget_cached_views(&freed);
     }
 }
 

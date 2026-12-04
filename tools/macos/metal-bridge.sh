@@ -741,6 +741,16 @@ static void make_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// Per-CB useResidencySet: avoids queue-attached kernel re-wiring slow modes
+// (MACBOX_METAL_PER_CB_RESIDENCY=0 restores queue-attached mode).
+static int per_cb_residency = 1;
+static inline void attach_residency(id<MTLCommandBuffer> cb)
+{
+    if (per_cb_residency && residency && cb) {
+        [cb useResidencySet:residency];
+    }
+}
+
 static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
@@ -765,10 +775,14 @@ static NTSTATUS init(void *p)
             rd.label = @"macbox";
             rd.initialCapacity = 4096;
             NSError *e = nil;
+            const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
+            if (pcbr && pcbr[0] == '0' && pcbr[1] == '\0') per_cb_residency = 0;
             residency = [device newResidencySetWithDescriptor:rd error:&e];
             if (residency) {
                 [residency requestResidency];
-                [queue addResidencySet:residency];
+                if (!per_cb_residency) {
+                    [queue addResidencySet:residency];
+                }
             }
             init_cache(a->cache);
             os_health_init();
@@ -1687,6 +1701,7 @@ static NTSTATUS present(void *p)
                                     }
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
+                                attach_residency(cb_interp);
                                 [cb_interp commit];
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
@@ -1791,6 +1806,7 @@ static NTSTATUS present(void *p)
         } else {
             [commands presentDrawable:drawable];
         }
+        attach_residency(commands);
         [commands commit];
         os_unfair_lock_lock(&residency_lock);
         if (residency_removed >= 64 || (residency_removed > 0 && (a->frame & 31) == 0)) {
@@ -3565,6 +3581,7 @@ static NTSTATUS submit(void *p)
                         if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime); \
                     } \
                 }]; \
+                attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
                 commands = [queue commandBufferWithUnretainedReferences]; \
                 cb_encoded = 0; \
@@ -4792,6 +4809,7 @@ static NTSTATUS submit(void *p)
                                     if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
+                            attach_residency(mfx_cb);
                             [mfx_cb commit];
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -4937,6 +4955,7 @@ static NTSTATUS submit(void *p)
                                     if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
+                            attach_residency(mfx_cb);
                             [mfx_cb commit];
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -5070,6 +5089,7 @@ static NTSTATUS submit(void *p)
                                     if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
                                 }
                             }];
+                            attach_residency(mfx_cb);
                             [mfx_cb commit];
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -5507,6 +5527,7 @@ static NTSTATUS submit(void *p)
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
+        attach_residency(commands);
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;

@@ -505,9 +505,9 @@ pub(crate) fn merge_mesh_rows() -> u8 {
 }
 
 /// The output size, as MacBox counts it, above which a mesh shader is
-/// translated again with its pixel shader: Metal's limit, or with
-/// `MACBOX_MERGE_MESH_ROWS` a lower mark (`MACBOX_LINK_MESH_OVER`, bytes;
-/// 24576 if unset), because D3DMetal counts rows of several elements larger.
+/// translated again with its pixel shader: Metal's 32 KiB limit on native
+/// Metal (`MACBOX_LINK_MESH_OVER` overrides), or 24576 on D3DMetal where
+/// multi-element rows are counted larger.
 #[cfg(windows)]
 pub(crate) fn link_mesh_over() -> u32 {
     static OVER: OnceLock<u32> = OnceLock::new();
@@ -515,7 +515,8 @@ pub(crate) fn link_mesh_over() -> u32 {
         if merge_mesh_rows() == 0 {
             return gdk_shader::emit::METAL_MESH_OUTPUT_BYTES;
         }
-        std::env::var("MACBOX_LINK_MESH_OVER").ok().and_then(|v| v.parse().ok()).unwrap_or(24576)
+        let default = if crate::metal::on() { gdk_shader::emit::METAL_MESH_OUTPUT_BYTES } else { 24576 };
+        std::env::var("MACBOX_LINK_MESH_OVER").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
 

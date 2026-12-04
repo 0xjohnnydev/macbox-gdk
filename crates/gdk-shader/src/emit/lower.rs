@@ -377,6 +377,7 @@ struct Lower<'a> {
     /// Float constants and values from integers the lowering made
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
+    mask_uses: std::cell::OnceCell<unused_masks::MaskUses>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1063,6 +1064,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             known: Default::default(),
+            mask_uses: Default::default(),
             low16: Map::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -11671,6 +11673,11 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        None if self.x.native.stage == HwStage::Cs && !self.x.native.wave64
+                            && self.unused_mask_input(b, n, phi.value) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };
@@ -11681,6 +11688,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+mod unused_masks;
 
 #[cfg(test)]
 mod tests;

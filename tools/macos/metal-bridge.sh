@@ -1054,35 +1054,46 @@ static uint8_t hud_char_code(char ch)
     }
 }
 
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int record_sample)
+static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int presented_frames, int fg_active)
 {
-    static u64 ts[64];
+    static u64 ts[128];
+    static uint8_t fw[128];
     static int head = 0, count = 0;
     static double disp_fps = -1.0, disp_ms = -1.0;
+    static int disp_fg = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
     static u64 last_update = 0, last_sys_update = 0;
     static int have_cpu = 0;
     static u64 prev_active = 0, prev_total = 0;
 
     u64 now = now_ns();
-    if (record_sample) {
+    if (presented_frames > 0) {
         ts[head] = now;
-        head = (head + 1) & 63;
-        if (count < 64) count++;
+        fw[head] = (uint8_t)presented_frames;
+        head = (head + 1) & 127;
+        if (count < 128) count++;
+        disp_fg = fg_active ? 1 : 0;
 
         if (count >= 2 && (last_update == 0 || now - last_update >= 200000000ull)) {
-            // Walk back up to ~500 ms (at least 2 samples) for a smooth live reading.
-            int n = 1;
-            u64 oldest = now;
+            // Walk back up to ~500 ms (at least 2 samples) and sum presented frames
+            // after `oldest` so MetalFX FG interpolated frames are counted accurately.
+            int samples = 1;
+            int oldest_idx = (head - 1) & 127;
+            u64 oldest = ts[oldest_idx];
+            u64 sum_frames = fw[oldest_idx];
             for (int i = 1; i < count; i++) {
-                u64 t = ts[(head - 1 - i) & 63];
-                if (now - t > 500000000ull && n >= 2) break;
+                int idx = (head - 1 - i) & 127;
+                u64 t = ts[idx];
+                if (now - t > 500000000ull && samples >= 2) break;
                 oldest = t;
-                n++;
+                oldest_idx = idx;
+                sum_frames += fw[idx];
+                samples++;
             }
-            if (n >= 2 && now > oldest) {
+            u64 total_frames = sum_frames - fw[oldest_idx];
+            if (samples >= 2 && now > oldest && total_frames > 0) {
                 double dt = (double)(now - oldest) * 1e-9;
-                disp_fps = (double)(n - 1) / dt;
+                disp_fps = (double)total_frames / dt;
                 disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
                 last_update = now;
             }
@@ -1121,7 +1132,10 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
         double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        snprintf(row0, sizeof(row0), "%4.1f FPS | %4.1f ms", f, m);
+        fps_len = snprintf(row0, sizeof(row0), "%4.1f FPS", f);
+        if (fps_len < 0) fps_len = 8;
+        if (fps_len > 12) fps_len = 12;
+        snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "%s | %4.1f ms", disp_fg ? " FG" : "", m);
     } else {
         snprintf(row0, sizeof(row0), "--.- FPS | --.- ms");
     }
@@ -1662,7 +1676,7 @@ static NTSTATUS present(void *p)
                                 }
                                 if (fps_overlay_enabled() && fps_hud_pipeline) {
                                     struct fps_hud_uniform ihud;
-                                    fill_fps_hud(&ihud, (float)ivp.width, (float)ivp.height, 0);
+                                    fill_fps_hud(&ihud, (float)ivp.width, (float)ivp.height, 2, 1);
                                     [ienc setRenderPipelineState:fps_hud_pipeline];
                                     [ienc setVertexBytes:&ihud length:sizeof(ihud) atIndex:0];
                                     [ienc setFragmentBytes:&ihud length:sizeof(ihud) atIndex:0];
@@ -1768,7 +1782,7 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)vp.width, (float)vp.height, 1);
+            fill_fps_hud(&hud, (float)vp.width, (float)vp.height, fg_paced_real ? 0 : 1, fg_paced_real);
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];

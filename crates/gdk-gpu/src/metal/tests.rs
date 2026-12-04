@@ -2049,3 +2049,57 @@ fn work_held_behind_a_title_store_runs_soon_with_no_call() {
         wait_for_word(done, round);
     }
 }
+
+/// The depth plane of a combined depth-stencil texture moves to and from a
+/// buffer, as a copy between D32_FLOAT_S8X24 and D32_FLOAT bounces it
+/// (`list::metal`, `copy_region_inner`): a cleared depth comes back out of a
+/// depth texture it was copied into.
+#[test]
+fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_buffer() {
+    let Some(m) = bridge("a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_buffer") else {
+        return;
+    };
+    let (w, h) = (64u32, 32u32);
+    let depth_texture = |format| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            usage: 1 | 4,
+            storage: 2,
+            ..Default::default()
+        })
+    };
+    let ds = depth_texture(format::mtl::DEPTH32_FLOAT_STENCIL8).expect("Depth32Float_Stencil8");
+    let d = depth_texture(format::mtl::DEPTH32_FLOAT).expect("Depth32Float");
+    let memory = Memory::new(1 << 20);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap");
+    let (row, image) = (u64::from(w) * 4, u64::from(w) * 4 * u64::from(h));
+    const BACK: u64 = 0x8_0000;
+
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    let clear = |texture| stream::Attachment { texture, load: 1, store: 0, ..Default::default() };
+    s.pass(&[], Some((clear(ds.handle), 0.75)), Some((clear(ds.handle), 0x5a)), (w, h), 1, 1);
+    s.end_pass();
+    s.barrier();
+    s.download(ds.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, 0, row, image);
+    s.barrier();
+    s.upload(wrapped.handle, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
+    s.barrier();
+    s.download(d.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, BACK, row, image);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), errors_before, "the depth-plane copies made GPU errors");
+
+    let words = memory.words();
+    let texels = (w * h) as usize;
+    let want = 0.75f32.to_bits();
+    assert!(words[..texels].iter().all(|&x| x == want), "the depth plane read out of the depth-stencil texture");
+    let back = (BACK / 4) as usize;
+    assert!(words[back..back + texels].iter().all(|&x| x == want), "the depth texture it was copied into");
+    for handle in [ds.handle, d.handle, wrapped.handle] {
+        m.release(handle);
+    }
+}

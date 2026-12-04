@@ -17,7 +17,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -357,8 +356,10 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
-    starved: bool,
+    /// Workers waiting for work, and threads waiting for a read to finish
+    /// (a full queue, a closing one): who a wake has to reach.
+    idle: usize,
+    finish_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -469,7 +470,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
-                    starved: false,
+                    idle: 0,
+                    finish_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -511,6 +513,24 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Wakes up to `reads` idle workers, one per read that can start.
+    fn wake(&self, lanes: &Lanes, reads: usize) {
+        for _ in 0..reads.min(lanes.idle) {
+            self.work.notify_one();
+        }
+    }
+
+    /// Waits for a read to finish (or a queue to close).
+    fn wait_finished<'a>(&self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.finish_waiters += 1;
+        let mut lanes = self
+            .finished
+            .wait(lanes)
+            .unwrap_or_else(|e| e.into_inner());
+        lanes.finish_waiters -= 1;
+        lanes
+    }
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -518,22 +538,31 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            lanes.idle += 1;
             lanes = scheduler
                 .work
                 .wait(lanes)
                 .unwrap_or_else(|e| e.into_inner());
+            lanes.idle -= 1;
             continue;
         };
+        // More reads wait: wake one idle worker more, which does the same in
+        // turn rather than waking every worker on every submit and finish.
+        if lanes.idle > 0 && lanes.lanes.values().any(|l| !l.reads.is_empty()) {
+            scheduler.work.notify_one();
+        }
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+        // Any staging freed by this read is picked up immediately by this
+        // worker on the next loop iteration (which then wakes another idle
+        // worker if more reads wait).
+        if lanes.finish_waiters > 0 {
+            scheduler.finished.notify_all();
         }
-        scheduler.finished.notify_all();
     }
 }
 
@@ -580,7 +609,10 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). When it has not, the
+    /// most deserving read that needs no staging (raw, or from memory) goes
+    /// ahead of it rather than the worker sleeping: those never take room
+    /// the waiting read needs, so it still starts as soon as it fits.
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
@@ -588,15 +620,39 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
+        let (&seq, &request) = self.lanes.get(&id)?.reads.first_key_value()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
             self.refused += 1;
-            return None;
+            let (id, seq) = self.unstaged()?;
+            return self.begin(id, seq, 0);
         }
-        lane.reads.pop_first();
+        self.begin(id, seq, staging)
+    }
+
+    /// The most deserving read that needs no staging: by class time, lane
+    /// clock and sequence number, among the first [`UNSTAGED_SCAN`] reads
+    /// of each lane.
+    fn unstaged(&self) -> Option<(u64, u64)> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (&seq, _) = l
+                    .reads
+                    .iter()
+                    .take(UNSTAGED_SCAN)
+                    .find(|(_, r)| staging_bytes(r) == 0)?;
+                Some(((self.clock[l.class], l.clock, seq), id, seq))
+            })
+            .min()
+            .map(|(_, id, seq)| (id, seq))
+    }
+
+    /// Starts read `seq` of lane `id`, holding `staging` bytes of staging.
+    fn begin(&mut self, id: u64, seq: u64, staging: u64) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
+        let request = lane.reads.remove(&seq)?;
+        let class = lane.class;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -624,9 +680,9 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (the title's
-    /// Submit).
-    fn submit(&mut self, id: u64) {
-        self.submit_as(id, true);
+    /// Submit). Returns the reads moved.
+    fn submit(&mut self, id: u64) -> usize {
+        self.submit_as(id, true)
     }
 
     /// As [`Lanes::submit`]; `explicit` false when a half-full queue submits
@@ -635,10 +691,10 @@ impl Lanes {
     /// a console title fills for the batch in its own submit path, right
     /// before Submit (`sub_1400e88f0`), so until then they name no page or a
     /// page that now holds something else. A status entry behind a held
-    /// read waits with it.
-    fn submit_as(&mut self, id: u64, explicit: bool) {
+    /// read waits with it. Returns the reads moved.
+    fn submit_as(&mut self, id: u64, explicit: bool) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -650,11 +706,12 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let before = lane.reads.len();
         // mac: with `ordered` (macOS Metal port f28024f6), commands are
         // numbered in enqueue order as they leave `unsubmitted`, held ones
         // too; without it, held ones get theirs at the Submit, after reads
@@ -709,6 +766,7 @@ impl Lanes {
             }
         }
         lane.flush();
+        lane.reads.len() - before
     }
 }
 
@@ -772,6 +830,9 @@ impl Lane {
     }
 }
 
+/// Reads of a lane looked through for one that needs no staging.
+const UNSTAGED_SCAN: usize = 256;
+
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
@@ -800,10 +861,7 @@ fn close_lane(id: u64) {
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -914,8 +972,8 @@ fn queue(this: QueueRef, command: Command) {
             if !WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!("dstorage: a full queue's reads into physical pages start before the title's Submit");
             }
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let reads = lanes.submit(id);
+            scheduler.wake(&lanes, reads);
         } else if !lane.auto_submit && !lane.unsubmitted.is_empty() {
             // mac: full of requests that wait for a Submit the title cannot
             // make while it waits here (`MACBOX_DSTORAGE_OPTIONS`).
@@ -923,13 +981,10 @@ fn queue(this: QueueRef, command: Command) {
             if !WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!("dstorage: a full queue with auto-submit disabled submitted before the title's Submit");
             }
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let reads = lanes.submit(id);
+            scheduler.wake(&lanes, reads);
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -937,8 +992,8 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
     if lane.auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
-        lanes.submit_as(id, false);
-        scheduler.work.notify_all();
+        let reads = lanes.submit_as(id, false);
+        scheduler.wake(&lanes, reads);
         let held = lanes.lanes.get(&id).map_or(0, |l| l.held.len());
         let n = AUTO_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
@@ -962,8 +1017,8 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len() + l.held.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     let before = lanes.overtaken[0];
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let reads = lanes.submit(id);
+    scheduler.wake(&lanes, reads);
     let [submits, reads, statuses] = lanes.overtaken;
     if submits != before && submits.is_power_of_two() {
         let order = if lanes.ordered { "1" } else { "off" };
@@ -1021,21 +1076,29 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let mut source_buf = None;
+    let source: &[u8] = if options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `source_size` bytes until completion.
+        unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
+    } else {
+        let buf = source_buf.insert(Scratch::new(request.source_size as usize));
+        read_into(request, buf).map_err(|hr| fail(hr, "reading the source"))?;
+        buf
+    };
     // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+    let mut packed = None;
+    let source: &[u8] = if bc != 0 && options & ZLIB != 0 {
+        let packed = packed.insert(Scratch::new(request.intermediate_size as usize));
+        let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+        &packed[..n]
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => bcpack::decode(bc, source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1105,18 +1168,71 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+/// A buffer for one request (a source read from a file, zlib's output on
+/// its way to BCPack, a destination's bytes on their way to scattered
+/// pages), drawn from a pool left by earlier requests so multi-megabyte
+/// requests avoid fresh zeroed allocations. The pool keeps up to
+/// [`SCRATCH_KEPT`] bytes.
+struct Scratch {
+    buffer: Vec<u8>,
+    len: usize,
+}
+
+/// Bytes the pool of [`Scratch`] buffers keeps between requests.
+const SCRATCH_KEPT: usize = 128 << 20;
+
+static SCRATCH: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+impl Scratch {
+    /// `len` bytes, of whatever an earlier request left in them: the
+    /// smallest kept buffer that is large enough, or a new one.
+    fn new(len: usize) -> Scratch {
+        let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let fit = (0..pool.len())
+            .filter(|&i| pool[i].len() >= len)
+            .min_by_key(|&i| pool[i].len());
+        let buffer = match fit {
+            Some(i) => pool.swap_remove(i),
+            None => {
+                drop(pool);
+                vec![0; len]
+            }
+        };
+        Scratch { buffer, len }
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buffer[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buffer[..self.len]
+    }
+}
+
+impl Drop for Scratch {
+    /// Returns the buffer to the pool, dropping the smallest kept buffers
+    /// while the pool holds more than [`SCRATCH_KEPT`] bytes.
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.buffer);
+        if buffer.len() > SCRATCH_KEPT {
+            return;
+        }
+        let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(buffer);
+        let mut kept: usize = pool.iter().map(Vec::len).sum();
+        while kept > SCRATCH_KEPT {
+            let Some(smallest) = (0..pool.len()).min_by_key(|&i| pool[i].len()) else {
+                break;
+            };
+            kept -= pool.swap_remove(smallest).len();
+        }
+    }
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1185,7 +1301,7 @@ fn into_destination(
     if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
         return fill(window.bytes()).map(drop);
     }
-    let mut data = vec![0; len];
+    let mut data = Scratch::new(len);
     let n = fill(&mut data)?;
     let mut pages = list();
     if super::xmem::write_physical(&pages, offset, &data[..n]) {
@@ -1537,7 +1653,8 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
-            starved: false,
+            idle: 0,
+            finish_waiters: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1569,7 +1686,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id));
+        for id in 0..3 {
+            l.submit(id);
+        }
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();
@@ -1591,17 +1710,75 @@ mod tests {
         read(&mut l, 0, 0, 1000); // raw: straight to its destination
         l.submit(0);
         let first = l.start().unwrap();
+        // Second compressed read waits for staging (60 + 60 > 100), so the
+        // staging-free raw read goes ahead of it rather than stalling.
+        let raw = l.start().unwrap();
+        assert_eq!((first.staging, raw.staging), (60, 0));
         assert!(l.start().is_none(), "60 + 60 > 100");
         l.finish(&first, Ok(()));
         let second = l.start().unwrap();
-        let raw = l.start().unwrap();
-        assert_eq!((second.staging, raw.staging), (60, 0));
+        assert_eq!(second.staging, 60);
         // Alone, a request larger than the buffer still runs.
         read(&mut l, 0, ZLIB, 500);
         l.submit(0);
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn reads_without_staging_go_ahead_of_one_waiting_for_it() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, ZLIB, 60); // blocks on staging
+        read(&mut l, 0, MEMORY_SOURCE | ZLIB, 60); // memory source: 0 staging
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status { array, index: 0 }));
+        read(&mut l, 1, 0, 16); // raw read on another lane: 0 staging
+        l.submit(0);
+        l.submit(1);
+        let first = l.start().unwrap();
+        assert_eq!((first.lane, first.staging), (0, 60));
+        // Lane 1 has lower lane clock (0 < 60), so its raw read goes next,
+        // then lane 0's memory-source read, while lane 0's second compressed
+        // read still waits for staging.
+        let lane1_raw = l.start().unwrap();
+        let lane0_mem = l.start().unwrap();
+        assert_eq!((lane1_raw.lane, lane1_raw.staging), (1, 0));
+        assert_eq!((lane0_mem.lane, lane0_mem.staging), (0, 0));
+        assert!(l.start().is_none());
+        // Finishing the bypassed read must not release the status entry ahead
+        // of the waiting compressed read.
+        l.finish(&lane0_mem, Ok(()));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        l.finish(&first, Ok(()));
+        let second = l.start().unwrap();
+        assert_eq!((second.lane, second.staging), (0, 60));
+        l.finish(&second, Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
+    }
+
+    #[test]
+    fn request_buffers_are_reused() {
+        // Use a size well above any test read so parallel tests do not share it.
+        const LEN: usize = 3 << 20;
+        let ptr = {
+            let mut s = Scratch::new(LEN);
+            s[0] = 0x5a;
+            s.as_ptr() as usize
+        };
+        let reused = Scratch::new(LEN - 1024);
+        assert_eq!(reused.len(), LEN - 1024);
+        assert_eq!(reused.as_ptr() as usize, ptr);
     }
 
     #[test]

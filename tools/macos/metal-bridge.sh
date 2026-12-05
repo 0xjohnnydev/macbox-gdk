@@ -3467,14 +3467,19 @@ static int integer_channels(MTLPixelFormat f, int *is_signed, int bits[4])
 // A float clear value for an integer channel, as the double Metal is given:
 // the closest value in the channel's range, ties to even, NaN as 0 (D3D11.3
 // functional spec 5.2.3.1, 3.2.2 and 5.2.3.3; `int_clear.rs` on the Rust
-// side). Metal itself truncates and wraps (-1 clears a UINT target to all
-// ones, +inf a SINT target to its minimum).
+// side). Given the raw floats, the conversion seen here (x86_64 under
+// Rosetta) truncates fractions and wraps or saturates out-of-range values by
+// format: -1 cleared a UINT32 target to all ones, +inf a SINT32 target to its
+// minimum. The rounding uses floor, so it doesn't depend on the thread's
+// rounding mode.
 static double integer_clear_value(float v, int is_signed, int bits)
 {
-    if (isnan(v)) return 0.0;
     double hi = is_signed ? ldexp(1.0, bits - 1) - 1.0 : ldexp(1.0, bits) - 1.0;
     double lo = is_signed ? -ldexp(1.0, bits - 1) : 0.0;
-    double r = rint((double)v);
+    if (isnan(v)) return 0.0;
+    if (isinf(v)) return v > 0 ? hi : lo;
+    double f = floor((double)v), d = (double)v - f; // exact for any float
+    double r = d > 0.5 ? f + 1.0 : d < 0.5 ? f : (fmod(f, 2.0) == 0.0 ? f : f + 1.0);
     return r < lo ? lo : r > hi ? hi : r;
 }
 

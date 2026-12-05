@@ -2346,6 +2346,19 @@ fn integer_channel_bits(view_format: u64) -> [u32; 4] {
     }
 }
 
+/// The words a partial clear writes for `colour` in a view of `view_format`:
+/// the float's bits for float and normalized formats (`type_off` 0), and for
+/// unsigned (1) and signed (2) integers the closest value in each channel's
+/// range (D3D11.3 5.2.3.1, [`crate::int_clear`]).
+fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
+    let bits = integer_channel_bits(view_format);
+    match type_off {
+        1 => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
+        2 => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
+        _ => colour.map(f32::to_bits),
+    }
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -2390,14 +2403,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
                         _ => 0,
                     };
-                    // Float clear values for integer channels take the closest
-                    // value in the channel's range (D3D11.3 5.2.3.1).
-                    let bits = integer_channel_bits(view_format);
-                    let vals = match type_off {
-                        1 => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
-                        2 => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
-                        _ => colour.map(f32::to_bits),
-                    };
+                    let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
                         u64::from(slice_count) | (u64::from(first) << 32)
                     } else {
@@ -3607,6 +3613,22 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {
+        use super::clear_words;
+        use crate::metal::format::mtl;
+        assert_eq!(clear_words(mtl::RGBA8_UINT, 1, [300.0, 1.5, -1.0, f32::INFINITY]), [255, 2, 0, 255]);
+        assert_eq!(clear_words(mtl::RGB10A2_UINT, 1, [2000.0, 0.5, 2.5, 7.0]), [1023, 0, 2, 3]);
+        assert_eq!(clear_words(mtl::RG16_SINT, 2, [-40000.0, 40000.0, -1.5, 0.0]), [-32768i32 as u32, 32767, -2i32 as u32, 0]);
+        assert_eq!(clear_words(mtl::R32_UINT, 1, [f32::INFINITY, f32::NAN, 2.5, 0.0]), [u32::MAX, 0, 2, 0]);
+        assert_eq!(
+            clear_words(mtl::RGBA32_SINT, 2, [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -2.5]),
+            [0, i32::MIN as u32, i32::MAX as u32, -2i32 as u32]
+        );
+        // Float formats keep the float's bits.
+        assert_eq!(clear_words(mtl::RGBA16_FLOAT, 0, [1.0, -0.5, 2.5, 0.0]), [1.0f32, -0.5, 2.5, 0.0].map(f32::to_bits));
+    }
+
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};

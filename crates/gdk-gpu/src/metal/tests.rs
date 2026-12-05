@@ -147,17 +147,18 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     // Outside the source tree (and the Wine prefix inside it), unique per run.
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = format!(r"Z:\tmp\macbox-archive-test-{}-{nanos}", std::process::id());
-    let (good, blocked) = (format!(r"{root}\good"), format!(r"{root}\blocked"));
-    for dir in [&good, &blocked] {
+    let (good, blocked, replay) = (format!(r"{root}\good"), format!(r"{root}\blocked"), format!(r"{root}\replay"));
+    for dir in [&good, &blocked, &replay] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked)] {
+    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked), ("replay", &replay), ("hit", &replay)] {
         let out = std::process::Command::new(&exe)
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
             .env("MACBOX_METAL_CACHE", cache)
+            .envs((phase == "replay").then_some(("MACBOX_TEST_ARCHIVE_FAIL_SAVE", "1")))
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -214,6 +215,16 @@ fn archive_phase(phase: &str) {
             assert!(after.rename_failures + after.save_failures > 0, "the failed write went unreported: {after:?}");
             // Rendering goes on after the failure.
             draw();
+        }
+        "replay" => {
+            // The first shard save fails (the test switch), not transiently: the
+            // shard is replaced and the pipeline added before it is replayed onto it.
+            draw();
+            let after = m.archive_stats(true);
+            assert!(after.save_failures >= 1, "the failed save went unreported: {after:?}");
+            assert!(after.shards_written >= 1, "the pipeline was not saved to a new shard: {after:?}");
+            let next = folder.join("pipelines-01.metallib");
+            assert!(std::fs::metadata(&next).is_ok_and(|md| md.is_file() && md.len() > 0), "no replayed shard at {next:?}");
         }
         _ => panic!("unknown phase {phase}"),
     }

@@ -529,6 +529,7 @@ impl Metal {
                 wraps,
                 stale_binds = texture::take_stale_binds(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
+                outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
                 dropped = ?crate::list::metal::dropped(),

@@ -2557,25 +2557,22 @@ fn typed_view(
         return Err(1);
     }
     let Some(place) = place else {
-        if address >= 0x10000 {
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-                let (below, above) = crate::metal::memory::wrap_neighbours(address as usize);
-                let (vm_state, vm_protect) = vm_state_at(address);
-                let fmt = |n: Option<crate::metal::memory::Neighbour>| {
-                    n.map_or_else(|| "none".to_owned(), |n| format!("base={:#x} size={:#x} distance={:#x}", n.base, n.len, n.distance))
-                };
-                tracing::warn!(
-                    address = format_args!("{address:#x}"),
-                    size,
-                    dxgi,
-                    vm_state,
-                    vm_protect = format_args!("{vm_protect:#x}"),
-                    wrap_below = %fmt(below),
-                    wrap_above = %fmt(above),
-                    "metal: a typed view outside any wrap"
-                );
-            }
+        if address >= 0x10000 && crate::unwrapped_views::note() {
+            let (below, above) = crate::metal::memory::wrap_neighbours(address as usize);
+            let (vm_state, vm_protect) = vm_state_at(address);
+            let fmt = |n: Option<crate::metal::memory::Neighbour>| {
+                n.map_or_else(|| "none".to_owned(), |n| format!("base={:#x} size={:#x} distance={:#x}", n.base, n.len, n.distance))
+            };
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                size,
+                dxgi,
+                vm_state,
+                vm_protect = format_args!("{vm_protect:#x}"),
+                wrap_below = %fmt(below),
+                wrap_above = %fmt(above),
+                "metal: a typed view outside any wrap"
+            );
         }
         return Err(3);
     };

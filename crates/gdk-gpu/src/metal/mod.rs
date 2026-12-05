@@ -437,6 +437,20 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// The last present, the counters then, and the time the report after
+    /// it took, for the long-frame line.
+    last: Option<Instant>,
+    sums: [u64; 9],
+    report_ns: u64,
+}
+
+/// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
+const LONG_FRAME: Duration = Duration::from_millis(100);
+
+fn frame_sums() -> [u64; 9] {
+    let [a, b, c, d, e, f] = queue::phase_sums();
+    let [g, h, i] = crate::watch::sums();
+    [a, b, c, d, e, f, g, h, i]
 }
 
 /// How often the frame line is written.
@@ -500,6 +514,30 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
+        let sums = frame_sums();
+        if let Some(last) = p.last.replace(now)
+            && now - last > LONG_FRAME
+            && queue::stats_timing_on()
+        {
+            let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
+            tracing::info!(
+                frame,
+                frame_ms = format_args!("{:.0}", (now - last).as_secs_f64() * 1e3),
+                present_ms = format_args!("{:.1}", args.cpu_ns as f64 / 1e6),
+                report_ms = format_args!("{:.1}", p.report_ns as f64 / 1e6),
+                submit_idle_ms = format_args!("{:.1}", d(0) / 1e6),
+                upload_ms = format_args!("{:.1}", d(1) / 1e6),
+                sync_ms = format_args!("{:.1}", d(2) / 1e6),
+                reap_ms = format_args!("{:.1}", d(3) / 1e6),
+                resolve_ms = format_args!("{:.1}", d(4) / 1e6),
+                complete_ms = format_args!("{:.1}", d(5) / 1e6),
+                guard_waits_ms = format_args!("{:.1}", d(6) / 1e3),
+                protection_ms = format_args!("{:.1}", d(7) / 1e3),
+                exceptions = d(8),
+                "metal long frame"
+            );
+        }
+        (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
@@ -517,6 +555,7 @@ impl Metal {
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
+            crate::hot_pages::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -555,6 +594,7 @@ impl Metal {
                 );
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }
     }
 

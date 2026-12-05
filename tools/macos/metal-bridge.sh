@@ -401,11 +401,17 @@ static _Atomic u64 gstats_gpu_gap_max_ns;
 static double gstats_last_gpu_end;
 static os_unfair_lock gstats_gap_lock = OS_UNFAIR_LOCK_INIT;
 
-static void stats_note_gpu_span(double gpu_start, double gpu_end)
+// Host time of the last commit of title work, under `submit_lock`.
+static double last_commit_at;
+
+// The GPU's idle time before a command buffer that ran from `gpu_start` to
+// `gpu_end`, for the stats line; returns it in seconds (0 if none).
+static double stats_note_gpu_span(double gpu_start, double gpu_end)
 {
+    double gap = 0.0;
     os_unfair_lock_lock(&gstats_gap_lock);
     if (gstats_last_gpu_end > 0.0 && gpu_start > gstats_last_gpu_end) {
-        double gap = gpu_start - gstats_last_gpu_end;
+        gap = gpu_start - gstats_last_gpu_end;
         if (gap < 1.0) {
             u64 gn = (u64)(gap * 1e9);
             atomic_fetch_add(&gstats_gpu_gap_ns, gn);
@@ -417,6 +423,21 @@ static void stats_note_gpu_span(double gpu_start, double gpu_end)
     }
     if (gpu_end > gstats_last_gpu_end) gstats_last_gpu_end = gpu_end;
     os_unfair_lock_unlock(&gstats_gap_lock);
+    return gap;
+}
+
+// `stats_note_gpu_span` for `done`. A gap past 100 ms is written at once with
+// when `done` was committed: late after the commit before it, the CPU held the
+// work back; late after its own commit, the GPU did.
+static void note_gpu_gap(id<MTLCommandBuffer> done, const char *what, u64 serial, double committed, double prev_committed)
+{
+    double gap = stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+    if (gap > 0.1 && gap < 1.0)
+        fprintf(stderr,
+                "macbox_metal: GPU idle %.0f ms before %s %llu: committed %.0f ms after the commit before, "
+                "started %.0f ms after its own commit, ran %.1f ms\n",
+                gap * 1e3, what, serial, (committed - prev_committed) * 1e3, (done.GPUStartTime - committed) * 1e3,
+                (done.GPUEndTime - done.GPUStartTime) * 1e3);
 }
 
 enum {
@@ -1807,7 +1828,13 @@ static NTSTATUS present(void *p)
         rfence_armed = 0;
         render_barrier_pending = 0;
         [encoder endEncoding];
+        int st_on = stats_enabled();
+        u64 shown = a->frame;
+        double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
+        last_commit_at = committed;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
+                note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -3582,6 +3609,8 @@ static NTSTATUS submit(void *p)
             if (cb_encoded) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
                 u64 _pre_ser = last_serial + 1; \
+                double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
+                last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                     if (done.status == MTLCommandBufferStatusError && error_word) { \
                         atomic_fetch_add(error_word, 1); \
@@ -3592,7 +3621,7 @@ static NTSTATUS submit(void *p)
                         u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9); \
                         atomic_fetch_add(gpu_word, cb_ns); \
                         if (gprof_sb) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns); \
-                        if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime); \
+                        if (st_on) note_gpu_gap(done, "serial", _pre_ser, _pre_at, _pre_prev); \
                     } \
                 }]; \
                 attach_residency(_pre_cb); \
@@ -5426,6 +5455,8 @@ static NTSTATUS submit(void *p)
         }
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
+        double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
+        last_commit_at = committed;
         [commands encodeSignalEvent:event value:serial];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
@@ -5443,7 +5474,7 @@ static NTSTATUS submit(void *p)
                 u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
                 atomic_fetch_add(gpu_word, cb_ns);
                 if (gprof_sb && recs_heap) atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
-                if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+                if (st_on) note_gpu_gap(done, "serial", serial, committed, prev_committed);
             }
             if (gprof_sb && recs_heap) {
                 if (done.status == MTLCommandBufferStatusCompleted && nsamp_cap > 0) {

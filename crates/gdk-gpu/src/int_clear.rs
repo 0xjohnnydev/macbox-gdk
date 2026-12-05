@@ -19,11 +19,10 @@ pub(crate) fn signed(v: f32, bits: u32) -> i32 {
 }
 
 /// `v` rounded to the nearest integer, ties to even, clamped to
-/// `[lo, hi]`; NaN gives 0. Every `f32` and both bounds are exact in `f64`.
+/// `[lo, hi]`. Every `f32` and both bounds are exact in `f64`. NaN stays NaN
+/// here, and the callers' `as` casts turn it into 0 (Rust's float-to-integer
+/// casts give 0 for NaN), as the rule wants.
 fn closest(v: f32, lo: f64, hi: f64) -> f64 {
-    if v.is_nan() {
-        return 0.0;
-    }
     f64::from(v).round_ties_even().clamp(lo, hi)
 }
 

@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -113,6 +113,11 @@ static id<MTLBinaryArchive> write_archive[ARCHIVE_KINDS];
 static int write_archive_loaded[ARCHIVE_KINDS];
 static int write_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
+// The adds since each kind's last successful save, replayed onto a new shard if
+// the shard fails to serialize. Touched only on archive_save_queue.
+static NSMutableArray *archive_dirty_adds[ARCHIVE_KINDS];
+static int archive_replaying;
+static int archive_fail_next_save;
 static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses;
 // Shards read at init, shards written to disk, and failures registering a
@@ -281,18 +286,41 @@ static void save_archive_kind_on_queue(int kind)
     }
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
+    BOOL saved = NO;
+    if (archive_fail_next_save) {
+        archive_fail_next_save = 0;
+        err = [NSError errorWithDomain:@"macbox" code:1 userInfo:@{NSLocalizedDescriptionKey: @"injected save failure"}];
+    } else {
+        saved = [write_archive[kind] serializeToURL:tmp_url error:&err];
+    }
+    if (!saved) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
         if (is_transient_compiler_error(err)) {
             atomic_fetch_add(&archive_dirty_count[kind], dirty);
         } else {
             // Reset a poisoned write archive so future pipelines still serialize cleanly.
+            // The adds since the last save go to the new shard, so they are not lost.
+            NSArray *pending = [archive_dirty_adds[kind] copy];
+            [archive_dirty_adds[kind] removeAllObjects];
             write_archive[kind] = nil;
             write_archive_loaded[kind] = 0;
             if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
                 write_shard_idx[kind]++;
                 write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+            }
+            if (!archive_replaying && pending.count) {
+                archive_replaying = 1;
+                ensure_write_archive_on_queue(kind);
+                if (write_archive[kind]) {
+                    for (void (^add_fn)(id<MTLBinaryArchive>, NSString *) in pending) {
+                        add_fn(write_archive[kind], write_archive_path[kind]);
+                        [archive_dirty_adds[kind] addObject:add_fn];
+                    }
+                    atomic_store(&archive_dirty_count[kind], pending.count);
+                    save_archive_kind_on_queue(kind);
+                }
+                archive_replaying = 0;
             }
         }
         return;
@@ -303,6 +331,7 @@ static void save_archive_kind_on_queue(int kind)
         return;
     }
     atomic_fetch_add(&archive_shards_written, 1);
+    [archive_dirty_adds[kind] removeAllObjects];
     if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
         write_shard_idx[kind]++;
         write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
@@ -356,6 +385,8 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
             ensure_write_archive_on_queue(kind);
             if (write_archive[kind]) {
                 add_fn(write_archive[kind], write_archive_path[kind]);
+                if (!archive_dirty_adds[kind]) archive_dirty_adds[kind] = [NSMutableArray new];
+                [archive_dirty_adds[kind] addObject:add_fn];
                 mark_archive_dirty_on_queue(kind);
             }
         }
@@ -776,7 +807,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -786,6 +817,8 @@ static NTSTATUS init(void *p)
             a->abi = ABI;
             return 0;
         }
+        // Test switch (bit 0): the next shard save fails once, to test the replay.
+        archive_fail_next_save = (a->test_hooks & 1) != 0;
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];

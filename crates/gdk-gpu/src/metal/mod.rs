@@ -78,6 +78,16 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
+/// The bridge's test switches: a save of the pipeline archive fails once when
+/// `MACBOX_TEST_ARCHIVE_FAIL_SAVE` is set. Only in the test build.
+fn test_hooks() -> u64 {
+    #[cfg(test)]
+    if std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some() {
+        return 1;
+    }
+    0
+}
+
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
     // The pipeline cache folder, from this process's environment (Wine's
@@ -101,6 +111,7 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        test_hooks: test_hooks(),
         cache,
         name: [0; 64],
         err: [0; 128],

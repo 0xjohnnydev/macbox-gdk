@@ -6,14 +6,25 @@
 
 /// A float clear value for an unsigned channel `bits` wide (1 to 32).
 pub(crate) fn unsigned(v: f32, bits: u32) -> u32 {
-    v as u32
+    let bits = bits.clamp(1, 32);
+    closest(v, 0.0, f64::from(u32::MAX >> (32 - bits))) as u32
 }
 
 /// A float clear value for a signed channel `bits` wide (1 to 32), as an
 /// `i32` (the channel's value, not its bit pattern).
 pub(crate) fn signed(v: f32, bits: u32) -> i32 {
-    let _ = bits;
-    v as i32
+    let bits = bits.clamp(1, 32);
+    let max = f64::from(i32::MAX >> (32 - bits));
+    closest(v, -max - 1.0, max) as i32
+}
+
+/// `v` rounded to the nearest integer, ties to even, clamped to
+/// `[lo, hi]`; NaN gives 0. Every `f32` and both bounds are exact in `f64`.
+fn closest(v: f32, lo: f64, hi: f64) -> f64 {
+    if v.is_nan() {
+        return 0.0;
+    }
+    f64::from(v).round_ties_even().clamp(lo, hi)
 }
 
 #[cfg(test)]

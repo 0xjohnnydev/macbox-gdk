@@ -2333,6 +2333,19 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
     barrier(this, 0, std::ptr::null());
 }
 
+/// The width of each channel of an integer view format, for its clear
+/// values; 32 for formats that aren't 8-, 16- or 10:10:10:2-bit integers.
+fn integer_channel_bits(view_format: u64) -> [u32; 4] {
+    match view_format {
+        format::mtl::R8_UINT | format::mtl::RG8_UINT | format::mtl::RGBA8_UINT | format::mtl::R8_SINT
+        | format::mtl::RG8_SINT | format::mtl::RGBA8_SINT => [8; 4],
+        format::mtl::R16_UINT | format::mtl::RG16_UINT | format::mtl::RGBA16_UINT | format::mtl::R16_SINT
+        | format::mtl::RG16_SINT | format::mtl::RGBA16_SINT => [16; 4],
+        format::mtl::RGB10A2_UINT => [10, 10, 10, 2],
+        _ => [32; 4],
+    }
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -2377,9 +2390,12 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
                         _ => 0,
                     };
+                    // Float clear values for integer channels take the closest
+                    // value in the channel's range (D3D11.3 5.2.3.1).
+                    let bits = integer_channel_bits(view_format);
                     let vals = match type_off {
-                        1 => colour.map(|c| c as u32),
-                        2 => colour.map(|c| (c as i32) as u32),
+                        1 => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
+                        2 => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
                         _ => colour.map(f32::to_bits),
                     };
                     let z_param = if kind == crate::metal::texture::kind::THREE {

@@ -60,6 +60,8 @@ mod draw;
 pub mod dxgi;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
+// mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
+mod unwrapped_views;
 // mac: `MACBOX_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;

@@ -125,6 +125,7 @@ const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.d
 /// The pipeline archive across processes: an empty cache gets a shard; a
 /// fresh process on that cache finds the pipeline in it; a cache where the
 /// shard cannot be put in place reports that and still runs the pipeline.
+/// Read-only launches use warm shards and compile cold misses without writing.
 /// Each phase is this test again in a child process, as the bridge reads its
 /// cache once per process.
 #[cfg(macbox_dxc_metal)]
@@ -147,17 +148,23 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     // Outside the source tree (and the Wine prefix inside it), unique per run.
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = format!(r"Z:\tmp\macbox-archive-test-{}-{nanos}", std::process::id());
-    let (good, blocked) = (format!(r"{root}\good"), format!(r"{root}\blocked"));
-    for dir in [&good, &blocked] {
+    let good = format!(r"{root}\good");
+    let blocked = format!(r"{root}\blocked");
+    let cold = format!(r"{root}\cold");
+    for dir in [&good, &blocked, &cold] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    for (phase, cache) in [("write", &good), ("hit", &good), ("blocked", &blocked)] {
+    for (phase, cache, read_only) in [
+        ("write", &good, "0"), ("hit", &good, "0"), ("blocked", &blocked, "0"),
+        ("read-only-hit", &good, "1"), ("read-only-miss", &cold, "1"),
+    ] {
         let out = std::process::Command::new(&exe)
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
             .env("MACBOX_METAL_CACHE", cache)
+            .env("MACBOX_METAL_ARCHIVE_READ_ONLY", read_only)
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -188,7 +195,7 @@ fn archive_phase(phase: &str) {
         .expect("the bridge made its cache folder");
     let shard = folder.join("pipelines.metallib");
     let before = m.archive_stats(false);
-    assert_eq!(before.enabled, 1, "{before:?}");
+    assert_eq!(before.enabled, u64::from(!phase.starts_with("read-only")), "{before:?}");
     match phase {
         "write" => {
             assert_eq!(before.shards_loaded, 0, "{before:?}");
@@ -214,6 +221,22 @@ fn archive_phase(phase: &str) {
             assert!(after.rename_failures + after.save_failures > 0, "the failed write went unreported: {after:?}");
             // Rendering goes on after the failure.
             draw();
+        }
+        "read-only-hit" => {
+            let contents = std::fs::read(&shard).unwrap();
+            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            draw();
+            let after = m.archive_stats(true);
+            assert!(after.hits > before.hits, "{after:?}");
+            assert_eq!(after.shards_written, 0, "{after:?}");
+            assert_eq!(std::fs::read(&shard).unwrap(), contents);
+        }
+        "read-only-miss" => {
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            draw();
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 0, "{after:?}");
+            assert!(!shard.exists(), "unexpected shard at {shard:?}");
         }
         _ => panic!("unknown phase {phase}"),
     }

@@ -80,7 +80,7 @@ pub(crate) fn working_set() -> u64 {
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
-    // The pipeline cache folder, from this process's environment (Wine's
+    // The pipeline cache settings, from this process's environment (Wine's
     // unix side does not see variables a parent set for a child process).
     let mut cache = [0u8; 1024];
     let folder = if std::env::var_os("MACBOX_METAL_NO_CACHE").is_some() {
@@ -104,6 +104,7 @@ fn make() -> Result<Metal, String> {
         cache,
         name: [0; 64],
         err: [0; 128],
+        archive_read_only: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_READ_ONLY").as_deref() == Ok("1")),
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };

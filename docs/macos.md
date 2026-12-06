@@ -71,6 +71,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_TRANSLATE_CLZERO=0\|1` | Toggle PE load-time translation of AMD `clzero` clear loops on hosts without `CLZERO` (auto-enabled on Rosetta / non-AMD hosts) |
 | `MACBOX_REWRITE_TRAPS=0` | Keep emulating trapped AMD-only instructions instead of rewriting each site at its first trap (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`; default on) |
 | `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_METAL_STAGING_CACHE_MIB=<n>` | Idle texture upload staging budget in MiB (default and maximum `256`, rounded down to 8 MiB chunks; `0` disables reuse of idle staging chunks). In-flight uploads retain their buffers until completion. `MACBOX_METAL_STATS=1` reports idle MiB, reuse counts, and new staging buffers. |
 | `MACBOX_FAST_FLUSH=0\|1` | Skip redundant 32-bit denormal flushes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |

@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// The switches a toggle may name, and `none`, which flips sides and
 /// changes nothing (the A/A check).
-pub(crate) const SWITCHES: [&str; 18] = [
+pub(crate) const SWITCHES: [&str; 19] = [
     "MACBOX_SYNC_EPOCH",
     "MACBOX_FLUSH_OVERLAPPING",
     "MACBOX_COPY_BACK_SPLIT",
@@ -51,6 +51,7 @@ pub(crate) const SWITCHES: [&str; 18] = [
     "MACBOX_DISPATCH_BATCH",
     "MACBOX_COPY_ORDER",
     "MACBOX_WIDENED_IN_PLACE",
+    "MACBOX_TEXTURE_BACK",
     NOTHING,
 ];
 

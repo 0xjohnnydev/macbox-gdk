@@ -391,7 +391,9 @@ fn first_time(kind: Kind, what: u8) -> bool {
 /// switch is off: one stored value looked at).
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
-    on() && crate::resource::texture_kind(resource).is_some_and(copied_back)
+    on()
+        && crate::ab::flag("MACBOX_TEXTURE_BACK", true, |_| false)
+        && crate::resource::texture_kind(resource).is_some_and(copied_back)
 }
 
 /// A texture a list's shaders write, noted when the draw or dispatch is

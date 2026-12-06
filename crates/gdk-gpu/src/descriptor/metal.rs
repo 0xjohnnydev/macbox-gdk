@@ -1765,6 +1765,11 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
 static MISSED_WAITS: Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>> = Mutex::new(None);
 static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Descriptor slots waiting for their memory to be wrapped (for the frame summary).
+pub(crate) fn missed_waits() -> usize {
+    MISSED_WAITS_COUNT.load(Ordering::Relaxed)
+}
+
 fn note_missed_slot(page: u64, heap: usize, slot: u32) {
     let mut map = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let list = map.get_or_insert_with(HashMap::new).entry(page).or_default();

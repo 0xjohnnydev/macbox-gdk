@@ -503,6 +503,14 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
+    let trace = crate::metal::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
+    record_with_pins(this, f);
+    if let Some((counts, started)) = trace {
+        counts.list(started.elapsed());
+    }
+}
+
+fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());

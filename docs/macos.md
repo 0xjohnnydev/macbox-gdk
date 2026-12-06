@@ -61,6 +61,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
+| `MACBOX_METAL_FRAME_TRACE=1` | Log per-present CPU work, pending pipeline requests, and cumulative Metal archive counters |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
@@ -103,3 +104,20 @@ tools/macos/tests/query-directory.sh
 ```
 
 The probe checks continuation, end-of-directory, and restart when the Windows x64 caller leaves a nonzero padding byte next to the restart flag.
+
+### Per-present frame timing
+
+Set `MACBOX_LOG=info MACBOX_METAL_FRAME_TRACE=1` to emit a `metal frame trace`
+line per present after the first. `frame_us` measures the elapsed time between
+consecutive presents. `list_us` sums the time in instrumented command-list
+recording, including pipeline waits inside those calls. `pipeline_ready_us`
+measures requests that found an unfinished pipeline at entry. `submit_us`
+measures CPU time spent handing off nonempty command batches to Metal. Work on
+different threads can overlap, and events near the sampling boundary can appear
+in the adjacent interval. These sums need not add up to `frame_us`.
+
+`archive_hits_total` and `archive_misses_total` are process totals. A run with
+no archive shards to read can compile pipelines without recording archive
+misses. `completed` is the latest completed Metal command-buffer serial.
+`MACBOX_METAL_STATS=1` also enables the bridge's long GPU-idle diagnostics,
+including the elapsed time between committing a buffer and its GPU start.

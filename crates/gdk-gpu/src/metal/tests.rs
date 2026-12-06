@@ -2340,6 +2340,221 @@ fn metalfx_frame_interpolator_inpaints_moving_light_sentinel_mvs() {
     }
 }
 
+#[test]
+fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan") else { return };
+
+    const IW: u32 = 320;
+    const IH: u32 = 180;
+    const OW: u32 = 480;
+    const OH: u32 = 270;
+    let make_tex = |w: u32, h: u32, format: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("FG border-exit test texture")
+    };
+
+    let prev_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let curr_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let out_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+    let depth_t = make_tex(IW, IH, format::mtl::R32_FLOAT, 1);
+    let motion_t = make_tex(IW, IH, format::mtl::RG16_FLOAT, 1);
+
+    let c_row = u64::from(OW) * 4;
+    let c_img = c_row * u64::from(OH);
+    let d_row = u64::from(IW) * 4;
+    let d_img = d_row * u64::from(IH);
+    let m_row = u64::from(IW) * 4;
+    let m_img = m_row * u64::from(IH);
+
+    let stg_p = m.new_buffer(c_img as usize).expect("stg_p");
+    let stg_c = m.new_buffer(c_img as usize).expect("stg_c");
+    let stg_d = m.new_buffer(d_img as usize).expect("stg_d");
+    let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
+    let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+
+    let errors_before = m.errors();
+    let zero_h = fg_f32_to_f16(0.0);
+
+    // Part A: stationary foreground bar above a fast perspective-expanding background
+    // with bottom vignette. Without border-exit MV attenuation, MTLFXFrameInterpolator
+    // falls back to prev(p + 0.5*mv) once p - 0.5*mv exits the bottom edge, duplicating
+    // the foreground bar and creating a hard horizontal brightness seam across the frame.
+    for frame in 0..4u16 {
+        // SAFETY: previous submit completed via `m.wait`.
+        let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
+        let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..OH {
+            let vig = if y > 215 {
+                (1.0f32 - (y - 215) as f32 / 55.0 * 0.75).max(0.25)
+            } else {
+                1.0
+            };
+            let bg = (80.0 * vig) as u8;
+            for x in 0..OW {
+                let i = ((y * OW + x) * 4) as usize;
+                let px = if (212..225).contains(&y) && (150..330).contains(&x) {
+                    [250u8, 20, 20, 255]
+                } else {
+                    [bg, bg, bg, 255]
+                };
+                p_s[i..i + 4].copy_from_slice(&px);
+                c_s[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        for y in 0..IH {
+            for x in 0..IW {
+                let i = (y * IW + x) as usize;
+                if (141..150).contains(&y) && (100..220).contains(&x) {
+                    d_s[i] = 0.025;
+                    m_s[i * 2] = zero_h;
+                    m_s[i * 2 + 1] = zero_h;
+                } else {
+                    let dy_h = (y as f32 - 70.0).max(1.0);
+                    let dx_h = x as f32 - 160.0;
+                    let z_m = 4.2 * (110.0 / dy_h);
+                    d_s[i] = 0.1 / z_m;
+                    let frac = if y > 70 { 0.42 * (dy_h / 110.0) } else { 0.0 };
+                    m_s[i * 2] = fg_f32_to_f16(-dx_h * frac);
+                    m_s[i * 2 + 1] = fg_f32_to_f16(-dy_h * frac);
+                }
+            }
+        }
+        let mut s = Stream::default();
+        s.upload(stg_p.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_c.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.barrier();
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: 0,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 10000.0,
+            fov_deg: 60.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 3 {
+            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("border-exit fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "border-exit fg frame {frame} timed out");
+    }
+
+    // SAFETY: frame 3 download completed.
+    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    let mut ghost_red = 0u32;
+    for y in 230..OH {
+        let i = ((y * OW + 240) * 4) as usize;
+        if out[i] > 100 && out[i] > out[i + 1].saturating_add(40) {
+            ghost_red += 1;
+        }
+    }
+    let mut max_seam = 0i32;
+    for y in 226..(OH - 1) {
+        let a = i32::from(out[((y * OW + 60) * 4) as usize]);
+        let b = i32::from(out[(((y - 1) * OW + 60) * 4) as usize]);
+        max_seam = max_seam.max((a - b).abs());
+    }
+    assert_eq!(ghost_red, 0, "border-exit foreground object duplicated into bottom strip");
+    assert!(max_seam <= 4, "border-exit horizontal seam remained on vignetted background: jump={max_seam}");
+
+    // Part B: uniform horizontal camera pan must stay unattenuated at the exiting border.
+    let pan_mv = fg_f32_to_f16(12.0);
+    for frame in 0..4u16 {
+        // SAFETY: previous submit completed via `m.wait`.
+        let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
+        let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..OH {
+            for x in 0..OW {
+                let i = ((y * OW + x) * 4) as usize;
+                let pv = (128.0 + 80.0 * ((x as f32 + f32::from(frame) * 18.0) * 0.08).sin()) as u8;
+                let cv = (128.0 + 80.0 * ((x as f32 + f32::from(frame + 1) * 18.0) * 0.08).sin()) as u8;
+                p_s[i..i + 4].copy_from_slice(&[pv, pv, pv, 255]);
+                c_s[i..i + 4].copy_from_slice(&[cv, cv, cv, 255]);
+            }
+        }
+        d_s.fill(0.02);
+        for i in 0..(IW * IH) as usize {
+            m_s[i * 2] = pan_mv;
+            m_s[i * 2 + 1] = zero_h;
+        }
+        let mut s = Stream::default();
+        s.upload(stg_p.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_c.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.barrier();
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: 0,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 10000.0,
+            fov_deg: 60.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 3 {
+            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("uniform-pan fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "uniform-pan fg frame {frame} timed out");
+    }
+    assert_eq!(m.errors(), errors_before, "Metal error during border-exit FG test");
+
+    // SAFETY: frame 3 download completed.
+    let out_pan = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    let mut pan_err = 0.0f32;
+    for x in 0..16u32 {
+        let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
+        let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
+        pan_err += (got - gt).abs();
+    }
+    let pan_l1 = pan_err / 16.0;
+    assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
+
+    for h in [
+        prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
+        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
+    ] {
+        m.release(h);
+    }
+}
+
 fn held_segment(waits: Vec<crate::hold::ValueWait>, done: u64, value: u64) -> std::sync::Arc<crate::list::metal::Segment> {
     let mut segment = crate::list::metal::Segment::default();
     segment.waits = waits;

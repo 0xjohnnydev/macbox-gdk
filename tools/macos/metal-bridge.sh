@@ -1267,7 +1267,7 @@ struct mfx_fg_entry {
     u64 last_use;
     __strong id interp; // id<MTLFXFrameInterpolator> on macOS 26+
 };
-#define MFX_FG_CACHE_CAP 4
+#define MFX_FG_CACHE_CAP 8
 static struct mfx_fg_entry mfx_fg_cache[MFX_FG_CACHE_CAP];
 static u64 mfx_fg_use_clock;
 #endif
@@ -1341,14 +1341,21 @@ static void mfx_fg_init(void)
     }
 }
 
-struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, _pad; };
+struct fg_snap_args {
+    uint32_t dst_w, dst_h;
+    uint32_t src_w, src_h;
+    float mv_sx, mv_sy;
+    uint32_t depth_rev, _pad;
+};
 
 // Combined single-pass compute pipeline for MetalFX Frame Interpolation:
-// converts/copies active-rect depth into R32Float, inpaints non-finite and
-// out-of-screen sentinel motion vectors (e.g. -10000.0) from the closest-depth
-// valid neighbor (7x7) instead of zeroing moving objects, and applies 3x3
-// closest-depth velocity dilation so moving silhouettes and light coronas keep
-// foreground motion vectors without corrupting depth.
+// resamples active DRS rect `src_w x src_h` into fixed `dst_w x dst_h` (avoiding
+// per-DRS-step texture/residency/interpolator churn), converts depth to R32Float,
+// skips far-sky sentinels in O(1), inpaints non-sky sentinel MVs (e.g. -10000.0)
+// from the closest-depth valid neighbor (3x3 first, 7x7 fallback), applies
+// depth-first 4-neighbor foreground velocity dilation on silhouette edges, and
+// attenuates border-exiting MVs when `p + 0.5*mv` hits a closer occluder or
+// divergent perspective flow.
 static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
 {
     int idx = depth_is_r32f ? 1 : 0;
@@ -1356,15 +1363,34 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     static NSString *const src =
         @"#include <metal_stdlib>\n"
         @"using namespace metal;\n"
-        @"struct FgSnapArgs { uint w; uint h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; };\n"
+        @"struct FgSnapArgs { uint dst_w; uint dst_h; uint src_w; uint src_h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; };\n"
         @"static inline bool mv_is_bad(float4 mv, FgSnapArgs a) {\n"
         @"    float2 px = mv.xy * float2(a.mv_sx, a.mv_sy);\n"
         @"    return !isfinite(mv.x) || !isfinite(mv.y)\n"
         @"        || fabs(mv.x) > 4096.0f || fabs(mv.y) > 4096.0f\n"
-        @"        || fabs(px.x) > float(a.w) || fabs(px.y) > float(a.h);\n"
+        @"        || fabs(px.x) > float(a.src_w) || fabs(px.y) > float(a.src_h);\n"
         @"}\n"
         @"static inline bool depth_is_closer(float cand, float cur, uint depth_rev) {\n"
         @"    return depth_rev != 0u ? (cand > cur) : (cand < cur);\n"
+        @"}\n"
+        @"static inline bool depth_closer_margin(float cand, float cur, uint depth_rev) {\n"
+        @"    if (depth_rev != 0u) return cand > cur * 1.05f + 1e-5f;\n"
+        @"    return (1.0f - cand) > (1.0f - cur) * 1.05f + 1e-5f;\n"
+        @"}\n"
+        @"static inline bool is_far_sky(float d, uint depth_rev) {\n"
+        @"    return depth_rev != 0u ? (d <= 1e-6f) : (d >= 1.0f - 1e-6f);\n"
+        @"}\n"
+        @"static inline float border_exit_t(float2 p, float2 mv_px, FgSnapArgs a) {\n"
+        @"    float2 h = -0.5f * mv_px;\n"
+        @"    float margin = min(2.0f, 0.125f * float(min(a.src_w, a.src_h)));\n"
+        @"    float2 lo = float2(margin);\n"
+        @"    float2 hi = float2(float(a.src_w) - 1.0f - margin, float(a.src_h) - 1.0f - margin);\n"
+        @"    float t = 1.0f;\n"
+        @"    if (p.x + h.x < lo.x && h.x < -1e-4f) t = min(t, max(0.0f, (lo.x - p.x) / h.x));\n"
+        @"    if (p.x + h.x > hi.x && h.x >  1e-4f) t = min(t, max(0.0f, (hi.x - p.x) / h.x));\n"
+        @"    if (p.y + h.y < lo.y && h.y < -1e-4f) t = min(t, max(0.0f, (lo.y - p.y) / h.y));\n"
+        @"    if (p.y + h.y > hi.y && h.y >  1e-4f) t = min(t, max(0.0f, (hi.y - p.y) / h.y));\n"
+        @"    return t;\n"
         @"}\n"
         @"kernel void fg_snap_depth_mv(\n"
         @"    depth2d<float, access::read> src_d [[texture(0)]],\n"
@@ -1374,31 +1400,87 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    constant FgSnapArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
-        @"    if (gid.x >= a.w || gid.y >= a.h) return;\n"
-        @"    float d0 = src_d.read(gid);\n"
+        @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
+        @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
+        @"        ? gid\n"
+        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
+        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"    float d0 = src_d.read(sp);\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
-        @"    float4 m0 = src_m.read(gid);\n"
+        @"    float4 m0 = src_m.read(sp);\n"
         @"    bool bad = mv_is_bad(m0, a);\n"
+        @"    if (bad && is_far_sky(d_clean, a.depth_rev)) {\n"
+        @"        dst_m.write(float4(0.0f), gid);\n"
+        @"        return;\n"
+        @"    }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
-        @"    int rad = bad ? 3 : 1;\n"
-        @"    int x0 = max(0, int(gid.x) - rad);\n"
-        @"    int x1 = min(int(a.w) - 1, int(gid.x) + rad);\n"
-        @"    int y0 = max(0, int(gid.y) - rad);\n"
-        @"    int y1 = min(int(a.h) - 1, int(gid.y) + rad);\n"
-        @"    for (int ny = y0; ny <= y1; ny++) {\n"
-        @"        for (int nx = x0; nx <= x1; nx++) {\n"
-        @"            uint2 np = uint2(uint(nx), uint(ny));\n"
-        @"            float4 nm = src_m.read(np);\n"
-        @"            if (mv_is_bad(nm, a)) continue;\n"
-        @"            float nd = src_d.read(np);\n"
-        @"            if (!isfinite(nd)) continue;\n"
-        @"            if (depth_is_closer(nd, best_d, a.depth_rev)) {\n"
-        @"                best_d = nd;\n"
-        @"                best_m = nm;\n"
+        @"    int sx = int(sp.x), sy = int(sp.y);\n"
+        @"    int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
+        @"    if (!bad) {\n"
+        @"        uint2 n4[4] = {\n"
+        @"            uint2(uint(max(0, sx - 1)), sp.y),\n"
+        @"            uint2(uint(min(sw, sx + 1)), sp.y),\n"
+        @"            uint2(sp.x, uint(max(0, sy - 1))),\n"
+        @"            uint2(sp.x, uint(min(sh, sy + 1))),\n"
+        @"        };\n"
+        @"        for (int k = 0; k < 4; k++) {\n"
+        @"            float nd = src_d.read(n4[k]);\n"
+        @"            if (isfinite(nd) && depth_closer_margin(nd, best_d, a.depth_rev)) {\n"
+        @"                float4 nm = src_m.read(n4[k]);\n"
+        @"                if (!mv_is_bad(nm, a)) { best_d = nd; best_m = nm; }\n"
         @"            }\n"
         @"        }\n"
+        @"    } else {\n"
+        @"        bool found = false;\n"
+        @"        int x0 = max(0, sx - 1), x1 = min(sw, sx + 1);\n"
+        @"        int y0 = max(0, sy - 1), y1 = min(sh, sy + 1);\n"
+        @"        for (int ny = y0; ny <= y1; ny++) {\n"
+        @"            for (int nx = x0; nx <= x1; nx++) {\n"
+        @"                uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                float nd = src_d.read(np);\n"
+        @"                if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                float4 nm = src_m.read(np);\n"
+        @"                if (mv_is_bad(nm, a)) continue;\n"
+        @"                best_d = nd; best_m = nm; found = true;\n"
+        @"            }\n"
+        @"        }\n"
+        @"        if (!found) {\n"
+        @"            int bx0 = max(0, sx - 3), bx1 = min(sw, sx + 3);\n"
+        @"            int by0 = max(0, sy - 3), by1 = min(sh, sy + 3);\n"
+        @"            for (int ny = by0; ny <= by1; ny++) {\n"
+        @"                for (int nx = bx0; nx <= bx1; nx++) {\n"
+        @"                    if (abs(nx - sx) <= 1 && abs(ny - sy) <= 1) continue;\n"
+        @"                    uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                    float nd = src_d.read(np);\n"
+        @"                    if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                    float4 nm = src_m.read(np);\n"
+        @"                    if (mv_is_bad(nm, a)) continue;\n"
+        @"                    best_d = nd; best_m = nm;\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    float2 mv_s = float2(a.mv_sx, a.mv_sy);\n"
+        @"    float2 mv_px = best_m.xy * mv_s;\n"
+        @"    float bt = border_exit_t(float2(sp), mv_px, a);\n"
+        @"    if (bt < 1.0f) {\n"
+        @"        float2 max_p = float2(float(a.src_w - 1u), float(a.src_h - 1u));\n"
+        @"        uint2 p1 = uint2(clamp(float2(sp) + 0.5f * mv_px, float2(0.0f), max_p));\n"
+        @"        uint2 p2 = uint2(clamp(float2(sp) + 0.25f * mv_px, float2(0.0f), max_p));\n"
+        @"        float dp1 = src_d.read(p1);\n"
+        @"        float dp2 = src_d.read(p2);\n"
+        @"        float4 pm1 = src_m.read(p1);\n"
+        @"        float4 pm2 = src_m.read(p2);\n"
+        @"        bool occl = !isfinite(dp1) || !isfinite(dp2) || mv_is_bad(pm1, a) || mv_is_bad(pm2, a)\n"
+        @"            || depth_closer_margin(dp1, best_d, a.depth_rev)\n"
+        @"            || depth_closer_margin(dp2, best_d, a.depth_rev);\n"
+        @"        float mv_mag = length(mv_px);\n"
+        @"        float mv_diff = max(length(pm1.xy * mv_s - mv_px), length(pm2.xy * mv_s - mv_px));\n"
+        @"        float mismatch = mv_diff / max(mv_mag, 1.0f);\n"
+        @"        float w_clamp = occl ? 1.0f : clamp((mismatch - 0.04f) / 0.10f, 0.0f, 1.0f);\n"
+        @"        best_m.xy *= (1.0f - w_clamp * (1.0f - bt));\n"
         @"    }\n"
         @"    dst_m.write(best_m, gid);\n"
         @"}\n"
@@ -1410,31 +1492,87 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    constant FgSnapArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
-        @"    if (gid.x >= a.w || gid.y >= a.h) return;\n"
-        @"    float d0 = src_d.read(gid).r;\n"
+        @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
+        @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
+        @"        ? gid\n"
+        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
+        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"    float d0 = src_d.read(sp).r;\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
-        @"    float4 m0 = src_m.read(gid);\n"
+        @"    float4 m0 = src_m.read(sp);\n"
         @"    bool bad = mv_is_bad(m0, a);\n"
+        @"    if (bad && is_far_sky(d_clean, a.depth_rev)) {\n"
+        @"        dst_m.write(float4(0.0f), gid);\n"
+        @"        return;\n"
+        @"    }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
-        @"    int rad = bad ? 3 : 1;\n"
-        @"    int x0 = max(0, int(gid.x) - rad);\n"
-        @"    int x1 = min(int(a.w) - 1, int(gid.x) + rad);\n"
-        @"    int y0 = max(0, int(gid.y) - rad);\n"
-        @"    int y1 = min(int(a.h) - 1, int(gid.y) + rad);\n"
-        @"    for (int ny = y0; ny <= y1; ny++) {\n"
-        @"        for (int nx = x0; nx <= x1; nx++) {\n"
-        @"            uint2 np = uint2(uint(nx), uint(ny));\n"
-        @"            float4 nm = src_m.read(np);\n"
-        @"            if (mv_is_bad(nm, a)) continue;\n"
-        @"            float nd = src_d.read(np).r;\n"
-        @"            if (!isfinite(nd)) continue;\n"
-        @"            if (depth_is_closer(nd, best_d, a.depth_rev)) {\n"
-        @"                best_d = nd;\n"
-        @"                best_m = nm;\n"
+        @"    int sx = int(sp.x), sy = int(sp.y);\n"
+        @"    int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
+        @"    if (!bad) {\n"
+        @"        uint2 n4[4] = {\n"
+        @"            uint2(uint(max(0, sx - 1)), sp.y),\n"
+        @"            uint2(uint(min(sw, sx + 1)), sp.y),\n"
+        @"            uint2(sp.x, uint(max(0, sy - 1))),\n"
+        @"            uint2(sp.x, uint(min(sh, sy + 1))),\n"
+        @"        };\n"
+        @"        for (int k = 0; k < 4; k++) {\n"
+        @"            float nd = src_d.read(n4[k]).r;\n"
+        @"            if (isfinite(nd) && depth_closer_margin(nd, best_d, a.depth_rev)) {\n"
+        @"                float4 nm = src_m.read(n4[k]);\n"
+        @"                if (!mv_is_bad(nm, a)) { best_d = nd; best_m = nm; }\n"
         @"            }\n"
         @"        }\n"
+        @"    } else {\n"
+        @"        bool found = false;\n"
+        @"        int x0 = max(0, sx - 1), x1 = min(sw, sx + 1);\n"
+        @"        int y0 = max(0, sy - 1), y1 = min(sh, sy + 1);\n"
+        @"        for (int ny = y0; ny <= y1; ny++) {\n"
+        @"            for (int nx = x0; nx <= x1; nx++) {\n"
+        @"                uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                float nd = src_d.read(np).r;\n"
+        @"                if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                float4 nm = src_m.read(np);\n"
+        @"                if (mv_is_bad(nm, a)) continue;\n"
+        @"                best_d = nd; best_m = nm; found = true;\n"
+        @"            }\n"
+        @"        }\n"
+        @"        if (!found) {\n"
+        @"            int bx0 = max(0, sx - 3), bx1 = min(sw, sx + 3);\n"
+        @"            int by0 = max(0, sy - 3), by1 = min(sh, sy + 3);\n"
+        @"            for (int ny = by0; ny <= by1; ny++) {\n"
+        @"                for (int nx = bx0; nx <= bx1; nx++) {\n"
+        @"                    if (abs(nx - sx) <= 1 && abs(ny - sy) <= 1) continue;\n"
+        @"                    uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                    float nd = src_d.read(np).r;\n"
+        @"                    if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                    float4 nm = src_m.read(np);\n"
+        @"                    if (mv_is_bad(nm, a)) continue;\n"
+        @"                    best_d = nd; best_m = nm;\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    float2 mv_s = float2(a.mv_sx, a.mv_sy);\n"
+        @"    float2 mv_px = best_m.xy * mv_s;\n"
+        @"    float bt = border_exit_t(float2(sp), mv_px, a);\n"
+        @"    if (bt < 1.0f) {\n"
+        @"        float2 max_p = float2(float(a.src_w - 1u), float(a.src_h - 1u));\n"
+        @"        uint2 p1 = uint2(clamp(float2(sp) + 0.5f * mv_px, float2(0.0f), max_p));\n"
+        @"        uint2 p2 = uint2(clamp(float2(sp) + 0.25f * mv_px, float2(0.0f), max_p));\n"
+        @"        float dp1 = src_d.read(p1).r;\n"
+        @"        float dp2 = src_d.read(p2).r;\n"
+        @"        float4 pm1 = src_m.read(p1);\n"
+        @"        float4 pm2 = src_m.read(p2);\n"
+        @"        bool occl = !isfinite(dp1) || !isfinite(dp2) || mv_is_bad(pm1, a) || mv_is_bad(pm2, a)\n"
+        @"            || depth_closer_margin(dp1, best_d, a.depth_rev)\n"
+        @"            || depth_closer_margin(dp2, best_d, a.depth_rev);\n"
+        @"        float mv_mag = length(mv_px);\n"
+        @"        float mv_diff = max(length(pm1.xy * mv_s - mv_px), length(pm2.xy * mv_s - mv_px));\n"
+        @"        float mismatch = mv_diff / max(mv_mag, 1.0f);\n"
+        @"        float w_clamp = occl ? 1.0f : clamp((mismatch - 0.04f) / 0.10f, 0.0f, 1.0f);\n"
+        @"        best_m.xy *= (1.0f - w_clamp * (1.0f - bt));\n"
         @"    }\n"
         @"    dst_m.write(best_m, gid);\n"
         @"}\n";
@@ -5011,35 +5149,39 @@ static NTSTATUS submit(void *p)
                 // Snapshot active-rect depth (as R32Float) and sanitized motion vectors
                 // in a single compute pass for live MetalFX Frame Interpolation
                 // (`MACBOX_METALFX_FG=1`) before later passes can reuse or clear those
-                // transient textures. Crop to active `in_w x in_h` so dynamic resolution
-                // stays aligned with `colorTexture`, zeroing non-finite / out-of-bounds
-                // sentinel MVs (e.g. -10000.0). Keep the largest viewport snapshot per frame.
+                // transient textures. Keep snapshot textures at fixed `depth_tex`
+                // dimensions and resample active DRS `sw x sh` inside the shader so DRS
+                // changes never trigger texture reallocation, residency commits, or
+                // MTLFXFrameInterpolator recreation. Keep the largest viewport per frame.
                 if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
                     && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
                     && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
                     && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
-                    NSUInteger sw = (in_w > 0 && (NSUInteger)in_w <= depth_tex.width) ? (NSUInteger)in_w : depth_tex.width;
-                    NSUInteger sh = (in_h > 0 && (NSUInteger)in_h <= depth_tex.height) ? (NSUInteger)in_h : depth_tex.height;
+                    NSUInteger dw = depth_tex.width, dh = depth_tex.height;
+                    NSUInteger sw = (in_w > 0 && (NSUInteger)in_w <= dw) ? (NSUInteger)in_w : dw;
+                    NSUInteger sh = (in_h > 0 && (NSUInteger)in_h <= dh) ? (NSUInteger)in_h : dh;
                     int depth_is_r32f = (depth_tex.pixelFormat == MTLPixelFormatR32Float);
                     int depth_ok = depth_is_r32f || mfx_is_depth_format(depth_tex.pixelFormat);
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
                     if (depth_ok && sw >= 64 && sh >= 64
-                        && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
+                        && (!snap_active || (u64)dw * (u64)dh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
                         id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> snap_d = mfx_ensure_private_tex(
                                 &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
-                                sw, sh, MTLPixelFormatR32Float,
+                                dw, dh, MTLPixelFormatR32Float,
                                 MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                             id<MTLTexture> snap_m = mfx_ensure_private_tex(
                                 &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
-                                sw, sh, motion_tex.pixelFormat,
+                                dw, dh, motion_tex.pixelFormat,
                                 MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                             if (snap_d && snap_m) {
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
                                 struct fg_snap_args sa = {
+                                    (uint32_t)dw,
+                                    (uint32_t)dh,
                                     (uint32_t)sw,
                                     (uint32_t)sh,
                                     fg_mv_scale_custom ? fg_mv_sx : smv_sx,
@@ -5056,13 +5198,15 @@ static NTSTATUS submit(void *p)
                                 [compute setTexture:snap_d atIndex:2];
                                 [compute setTexture:snap_m atIndex:3];
                                 [compute setBytes:&sa length:sizeof(sa) atIndex:0];
-                                [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
+                                [compute dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                                compute_dirty = 1;
-                                fg_snap_w = sw;
-                                fg_snap_h = sh;
-                                fg_snap_mv_sx = smv_sx;
-                                fg_snap_mv_sy = smv_sy;
+                                GPROF_TAG(3);
+                                // snap_d / snap_m are private bridge textures read only by present()
+                                // behind `fence`; the title never reads them, so don't dirty compute.
+                                fg_snap_w = dw;
+                                fg_snap_h = dh;
+                                fg_snap_mv_sx = smv_sx * ((float)dw / (float)sw);
+                                fg_snap_mv_sy = smv_sy * ((float)dh / (float)sh);
                                 fg_snap_near = cam_near;
                                 fg_snap_far = cam_far;
                                 fg_snap_fov = cam_fov;
@@ -5221,6 +5365,8 @@ static NTSTATUS submit(void *p)
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                                 if (sd && sm) {
                                     struct fg_snap_args sa = {
+                                        (uint32_t)depth_t.width,
+                                        (uint32_t)depth_t.height,
                                         (uint32_t)depth_t.width,
                                         (uint32_t)depth_t.height,
                                         isfinite(cmd_mv_sx) ? cmd_mv_sx : 1.0f,

@@ -2865,6 +2865,9 @@ static const u64 K_BARRIER_NO_IND = 1ull << 32;
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
+// One difference: a mesh record with groups in x runs as (x, 1, 1) even
+// when it leaves y or z 0, which some titles' records do (the D3D12 rule
+// ran it empty). MACBOX_METAL_MESH_RECORDS_1D=0 keeps the D3D12 rule.
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -2885,7 +2888,11 @@ static const char *CLAMP_SOURCE =
     "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
+    "#if MESH_RECORDS_1D\n"
+    "        g = uint3(min(g.x, 65535u), g.x ? 1u : min(g.y, 1u), g.x ? 1u : min(g.z, 1u));\n"
+    "#else\n"
     "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "#endif\n"
     "    }\n"
     "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
@@ -3397,7 +3404,12 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        const char *one_d = getenv("MACBOX_METAL_MESH_RECORDS_1D");
+        BOOL records_1d = !(one_d && strcmp(one_d, "0") == 0);
+        if (!records_1d) fprintf(stderr, "macbox_metal: MACBOX_METAL_MESH_RECORDS_1D=0: mesh records with y or z of 0 run empty\n");
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.preprocessorMacros = @{ @"MESH_RECORDS_1D": @(records_1d ? 1 : 0) };
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:o error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "macbox_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");

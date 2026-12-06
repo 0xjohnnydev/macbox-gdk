@@ -1056,6 +1056,11 @@ impl CopyLocation {
     pub(crate) fn whole(resource: This) -> Self {
         Self { resource, kind: 0, footprint: crate::resource::PlacedFootprint::new(0, 0, 0, 0, 0) }
     }
+    /// Subresource `index` of `resource` (tests).
+    #[cfg(test)]
+    pub(crate) fn subresource(resource: This, index: u32) -> Self {
+        Self { resource, kind: 0, footprint: crate::resource::PlacedFootprint::new(u64::from(index), 0, 0, 0, 0) }
+    }
 }
 
 /// Texture read backs since the last frame-rate line: how many, bytes

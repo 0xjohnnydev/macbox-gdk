@@ -3068,6 +3068,28 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    test_texture_with_mips(width, height, format, layout, 1)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_with_mips(width: u64, height: u32, format: u32, layout: u32, mip_levels: u16) -> This {
+    test_texture_with(width, height, format, layout, mip_levels, 1, 1, 0)
+}
+
+/// A committed 2D title texture for tests with `layers` array slices,
+/// `samples` per pixel and D3D12 resource `flags`.
+#[cfg(all(test, windows))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_texture_with(
+    width: u64,
+    height: u32,
+    format: u32,
+    layout: u32,
+    mip_levels: u16,
+    layers: u16,
+    samples: u32,
+    flags: u32,
+) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3080,13 +3102,13 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         alignment: 0,
         width,
         height,
-        depth_or_array_size: 1,
-        mip_levels: 1,
+        depth_or_array_size: layers,
+        mip_levels,
         format,
-        sample_count: 1,
+        sample_count: samples,
         sample_quality: 0,
         layout,
-        flags: 0,
+        flags,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(

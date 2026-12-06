@@ -690,6 +690,7 @@ fn land_raw(
 #[cfg(windows)]
 pub(crate) struct MetalTarget {
     texture: Arc<crate::metal::texture::MetalTexture>,
+    leading: Option<Arc<crate::metal::texture::MetalTexture>>,
     layout: gdk_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
@@ -717,6 +718,12 @@ impl MetalTarget {
             return None;
         }
         let end = at.checked_add(size).filter(|_| at != 0 && size != 0)?;
+        let leading = if texture.host_mip(0).is_none() {
+            let (_, desc) = crate::resource::texture_memory(resource)?;
+            Some(texture.omitted_copy_backing(&desc)?)
+        } else {
+            None
+        };
         // Mark GPU-written so our tiled write-back to title memory is never
         // mistaken for a title CPU write and re-uploaded to Metal.
         texture.gpu_wrote();
@@ -731,7 +738,7 @@ impl MetalTarget {
                 "the first texture of a kind copied back written through a bound view (Metal)"
             );
         }
-        Some(MetalTarget { texture, layout, ticket: TICKETS.track(resource as usize, at, end) })
+        Some(MetalTarget { texture, leading, layout, ticket: TICKETS.track(resource as usize, at, end) })
     }
 
     pub(crate) fn owner(&self) -> usize {
@@ -759,6 +766,7 @@ pub(crate) struct MetalBack {
     mips: u32,
     layout: gdk_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    _leading_staging: Option<crate::metal::texture::Staging>,
 }
 
 // SAFETY: `data` points into Metal shared buffer `buffer`, kept alive until Drop.
@@ -795,6 +803,11 @@ pub(crate) fn record_metal(
     }
     let m = crate::metal::metal()?;
     let t = target.texture;
+    let leading_handle = match (t.host_mip(0), target.leading.as_ref()) {
+        (_, Some(leading)) => leading.handle,
+        (Some(_), None) => t.handle,
+        (None, None) => return None,
+    };
     let mips = t.mips.max(1);
     let slices = if t.kind == crate::metal::texture::kind::THREE { 1 } else { t.depth_or_layers.max(1) };
     if (mips, slices) != (target.layout.desc.mips, target.layout.slices) {
@@ -842,13 +855,20 @@ pub(crate) fn record_metal(
             (b.handle, b.cpu)
         }
     };
+    let leading_staging = target.leading.as_ref().and_then(|leading| {
+        leading.refresh_now(crate::frame::current(), stream)
+    });
+    if leading_staging.is_some() {
+        stream.barrier();
+    }
     for slice in 0..slices {
         for mip in 0..mips {
             let s = subs[(slice * mips + mip) as usize];
             let mip_w = (t.width >> mip).max(1);
             let mip_h = (t.height >> mip).max(1);
             let image = u64::from(s.pitch) * u64::from(s.rows);
-            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, s.depth], buf_handle, s.offset, u64::from(s.pitch), image);
+            let (handle, level) = t.host_mip(mip).map_or((leading_handle, mip), |level| (t.handle, level));
+            stream.download(handle, level, slice, [0, 0, 0], [mip_w, mip_h, s.depth], buf_handle, s.offset, u64::from(s.pitch), image);
         }
     }
     count(RECORDED, 1);
@@ -862,6 +882,7 @@ pub(crate) fn record_metal(
             mips,
             layout: target.layout,
             ticket: target.ticket,
+            _leading_staging: leading_staging,
         }),
         t,
     ))

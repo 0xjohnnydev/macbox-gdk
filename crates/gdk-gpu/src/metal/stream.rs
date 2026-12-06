@@ -73,6 +73,9 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// A sparse texture's subresource gives its memory back once this
+    /// stream's command buffer has run ([`Stream::sparse_unmap`]).
+    SparseUnmap = 33,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -730,6 +733,13 @@ impl Stream {
             Kind::Upload,
             &[buffer, offset, row, image, texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2]],
         );
+    }
+
+    /// `texture`'s `level` and `slice`, which this stream fills with
+    /// zeros, gives its tiles back once the stream has run (sparse textures
+    /// only; unmapped tiles read zero, so nothing reads differently).
+    pub(crate) fn sparse_unmap(&mut self, texture: Handle, level: u32, slice: u32) {
+        self.push(Kind::SparseUnmap, &[texture, u64::from(level), u64::from(slice)]);
     }
 
     /// Copies `size` texels of `texture`'s level and slice at `origin` into

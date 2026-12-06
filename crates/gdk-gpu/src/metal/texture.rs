@@ -85,6 +85,9 @@ pub(crate) struct MetalTexture {
     pub(crate) depth_or_layers: u32,
     pub(crate) mips: u32,
     pub(crate) samples: u32,
+    /// Made sparse (`MACBOX_TEX_SPARSE`): a subresource has memory only
+    /// once something was written into it, and reads zero until then.
+    pub(crate) sparse: bool,
     /// The GPU writes it (render target, depth, unordered access): never
     /// uploaded from title memory.
     pub(crate) target: bool,
@@ -145,6 +148,9 @@ struct RefreshState {
     /// 1: all zeros / unmapped, >= 4: non-zero `hash_bytes`).
     page_hashes: Vec<u64>,
     unmapped: BTreeSet<usize>,
+    /// Local (sparse textures): per subresource, whether non-zero texels were
+    /// uploaded since it last went back to zeros (so it has memory).
+    live: Vec<bool>,
 }
 
 // SAFETY: the texture's memory address is only read; the handles are
@@ -343,6 +349,31 @@ pub(crate) fn evict_unused(frame: u64) {
     }
 }
 
+/// The sparse textures' part of [`debug_stats`]: how many, their
+/// size as ordinary textures, tiles mapped, placement heaps, and the bytes
+/// saved (ordinary size minus heaps).
+fn sparse_stats_text() -> String {
+    let Some(m) = super::metal() else { return String::from("sparse=none") };
+    let s = m.sparse_stats();
+    if s.available == 0 || s.textures + s.heaps == 0 {
+        return String::from("sparse=none");
+    }
+    format!(
+        "sparse={}(dense={}M mapped={}M heaps={}/{}M saved={}M maps={} unmaps={} fills={} released={} fallback={})",
+        s.textures,
+        s.dense_bytes >> 20,
+        s.mapped_bytes >> 20,
+        s.heaps,
+        s.heap_bytes >> 20,
+        (s.dense_bytes as i64 - s.heap_bytes as i64) >> 20,
+        s.maps,
+        s.unmaps,
+        s.zero_fills,
+        s.released,
+        s.fallbacks
+    )
+}
+
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
     let (mut t_cnt, mut t_b) = (0u64, 0u64);
@@ -430,8 +461,8 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade} {}",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20, sparse_stats_text()
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -547,6 +578,9 @@ struct UploadCmd {
     slice: u32,
     origin: [u32; 3],
     size: [u32; 3],
+    /// The upload is all zeros over the whole subresource of a sparse
+    /// texture, which then gives its memory back ([`Stream::sparse_unmap`]).
+    unmap: bool,
 }
 
 /// Dirty pages/checksum taken for one texture in Phase 1 before parallel detiling.
@@ -832,7 +866,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
             for c in cmds {
+                {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
             }
             if let Some(s) = staging {
                 stagings.push(s);
@@ -846,7 +885,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish().into_iter().collect()
     }
@@ -1081,7 +1125,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
             }
             for c in cmds {
+                {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
             }
             if let Some(s) = staging {
                 stagings.push(s);
@@ -1106,7 +1155,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
         }
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish().into_iter().collect()
     };
@@ -1250,6 +1304,33 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
 }
 
+/// Whether a CPU-fed texture of `bytes` should be sparse:
+/// `MACBOX_TEX_SPARSE=1` (off by default), at least
+/// `MACBOX_TEX_SPARSE_MIN_KB` KiB (256 by default; smaller ones are mostly
+/// their mip tail and a 16 KiB tile).
+fn sparse_wanted(bytes: u64) -> bool {
+    static SWITCH: OnceLock<(bool, u64)> = OnceLock::new();
+    let (on, min) = *SWITCH.get_or_init(|| {
+        let on = std::env::var("MACBOX_TEX_SPARSE").ok().as_deref() == Some("1");
+        let min = std::env::var("MACBOX_TEX_SPARSE_MIN_KB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(256) << 10;
+        if on {
+            tracing::info!(min_kib = min >> 10, "metal: CPU-fed textures with mips are made sparse (MACBOX_TEX_SPARSE)");
+        }
+        (on, min)
+    });
+    #[cfg(test)]
+    if let Some(forced) = SPARSE_FOR_TESTS.with(|f| f.get()) {
+        return forced && bytes >= min;
+    }
+    on && bytes >= min
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests turn sparse textures on or off for their own thread.
+    pub(crate) static SPARSE_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
 fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     let m = super::metal()?;
@@ -1322,7 +1403,14 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
                 .saturating_mul(4)
         })
         .max(4096);
-    let made = m.texture(TextureArgs {
+    // CPU-fed textures with a chain of mips may be made sparse.
+    let want_sparse = !target
+        && samples == 1
+        && mips > 1
+        && (kind == kind::TWO || kind == kind::TWO_ARRAY)
+        && usage & (2 | 4) == 0
+        && sparse_wanted(est_bytes);
+    let (made, sparse) = m.texture_made(TextureArgs {
         kind,
         format,
         width: desc.width,
@@ -1334,6 +1422,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         usage,
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
+        sparse: u64::from(want_sparse),
         ..Default::default()
     })?;
     Some(MetalTexture {
@@ -1347,6 +1436,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         depth_or_layers: if desc.dimension == TEXTURE_3D { depth } else { layers },
         mips,
         samples,
+        sparse,
         target,
         gpu_written: AtomicBool::new(target),
         usage,
@@ -1375,6 +1465,13 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
 }
 
 impl MetalTexture {
+    /// Local (tests): the byte span of subresource `sub` (`slice * mips +
+    /// mip`) in the title's memory, from the start of the texture.
+    #[cfg(test)]
+    pub(crate) fn span_of(&self, sub: usize) -> (usize, usize) {
+        self.spans[sub]
+    }
+
     #[inline]
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
@@ -1801,6 +1898,7 @@ impl MetalTexture {
                         depth_or_layers: self.depth_or_layers,
                         mips: self.mips,
                         samples: 1,
+                        sparse: false,
                         target: true,
                         gpu_written: AtomicBool::new(true),
                         usage: 1 | 2 | 0x10,
@@ -1957,7 +2055,12 @@ impl MetalTexture {
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish()
     }
@@ -1975,7 +2078,12 @@ impl MetalTexture {
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
         for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                if c.unmap {
+                    stream.sparse_unmap(c.tex, c.mip, c.slice);
+                }
+            }
         }
         batch.finish()
     }
@@ -2077,6 +2185,9 @@ impl MetalTexture {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.hashes.len() != sub_count {
             st.hashes.resize(sub_count, 0);
+        }
+        if self.sparse && st.live.len() != sub_count {
+            st.live.resize(sub_count, false);
         }
         let span = |sub: usize| self.spans.get(sub).copied().unwrap_or((0, len));
         let page = crate::watch::PAGE;
@@ -2415,7 +2526,11 @@ impl MetalTexture {
                             slice,
                             origin: [0, y_px, 0],
                             size: [mip_w, h_px, 1],
+                            unmap: false,
                         });
+                        if self.sparse {
+                            st.live[sub] = true;
+                        }
                         // Sentinel 2: uploaded via partial rows, so `st.hashes[sub] == 0`
                         // ("never uploaded") does not re-upload clean subresources, while
                         // a later full-subresource touch still re-uploads rather than hash-skipping.
@@ -2445,6 +2560,12 @@ impl MetalTexture {
                     }
                     h
                 };
+                // A sparse texture's subresource that held no data since it
+                // was last zero has no memory and reads zero already.
+                if self.sparse && hash == 1 && !st.live[sub] {
+                    st.hashes[sub] = 1;
+                    continue;
+                }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -2486,7 +2607,11 @@ impl MetalTexture {
                     slice,
                     origin: [0; 3],
                     size: [mip_w, mip_h, depth],
+                    unmap: self.sparse && hash == 1,
                 });
+                if self.sparse {
+                    st.live[sub] = hash != 1;
+                }
                 st.hashes[sub] = hash;
                 uploaded_any = true;
             }

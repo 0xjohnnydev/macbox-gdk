@@ -363,10 +363,24 @@ impl Metal {
     }
 
     /// A texture, resident until released.
-    pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
+    pub(crate) fn texture(&self, desc: TextureArgs) -> Option<Object> {
+        self.texture_made(desc).map(|(o, _)| o)
+    }
+
+    /// Like [`Metal::texture`], and whether the bridge made it sparse
+    /// (asked for with `desc.sparse`).
+    pub(crate) fn texture_made(&self, mut desc: TextureArgs) -> Option<(Object, bool)> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
-        (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+        (desc.ok != 0).then_some((Object { handle: desc.handle, resource_id: desc.resource_id }, desc.sparse != 0))
+    }
+
+    /// The sparse textures' counters.
+    pub(crate) fn sparse_stats(&self) -> bridge::SparseStatsArgs {
+        let mut a = bridge::SparseStatsArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::SparseStats, &mut a) };
+        a
     }
 
     /// A view of a texture (another format, type, levels, slices or

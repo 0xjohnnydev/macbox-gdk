@@ -2103,3 +2103,259 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
         m.release(handle);
     }
 }
+
+/// A sparse texture made through the bridge (`TextureArgs::sparse`),
+/// as `MACBOX_TEX_SPARSE=1` makes CPU-fed textures with mips.
+fn sparse_texture(m: &Metal, format: u64, size: u32, layers: u32, levels: u32) -> Option<Object> {
+    let kind = if layers > 1 { texture::kind::TWO_ARRAY } else { texture::kind::TWO };
+    let (t, sparse) = m
+        .texture_made(TextureArgs {
+            kind,
+            format,
+            width: u64::from(size),
+            height: u64::from(size),
+            layers: u64::from(layers),
+            levels: u64::from(levels),
+            usage: 1 | 0x10,
+            storage: 2,
+            sparse: 1,
+            ..Default::default()
+        })
+        .expect("texture");
+    if !sparse {
+        // Placement sparse textures need macOS 26; older systems get a
+        // dense texture, which the rest of the suite already covers.
+        eprintln!("placement sparse textures are not available here; nothing to check");
+        m.release(t.handle);
+        return None;
+    }
+    Some(t)
+}
+
+fn submit_and_wait(m: &Metal, s: &mut Stream) {
+    let serial = m.submit(s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+}
+
+/// Mips of a sparse texture that nothing wrote read zero, by blit as by a
+/// shader, and the mips that were written keep their texels; only the
+/// written ones take memory.
+#[test]
+fn a_sparse_texture_reads_zero_where_nothing_was_written_and_keeps_what_was() {
+    let Some(m) = bridge("a_sparse_texture_reads_zero_where_nothing_was_written_and_keeps_what_was") else { return };
+    let before = m.sparse_stats();
+    let Some(t) = sparse_texture(m, format::mtl::RGBA8_UNORM, 512, 1, 10) else { return };
+    let memory = Memory::new(4 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const BACK: u64 = 2 << 20;
+    let level_size = |l: u32| (512u32 >> l).max(1);
+    let mut s = Stream::default();
+    let mut at = 0u64;
+    for l in 3..10u32 {
+        let n = level_size(l);
+        let bytes = u64::from(n * n * 4);
+        memory.bytes()[at as usize..(at + bytes) as usize].fill(l as u8 * 20 + 1);
+        s.upload(w.handle, at, u64::from(n * 4), bytes, t.handle, l, 0, [0; 3], [n, n, 1]);
+        at += bytes;
+    }
+    s.barrier();
+    let mut back = BACK;
+    let mut spans = Vec::new();
+    for l in 0..10u32 {
+        let n = level_size(l);
+        let bytes = u64::from(n * n * 4);
+        s.download(t.handle, l, 0, [0; 3], [n, n, 1], w.handle, back, u64::from(n * 4), bytes);
+        spans.push((back as usize, (back + bytes) as usize));
+        back += bytes;
+    }
+    memory.bytes()[BACK as usize..].fill(0xee);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    for (l, &(a, b)) in spans.iter().enumerate() {
+        let want = if l < 3 { 0 } else { l as u8 * 20 + 1 };
+        assert!(memory.bytes()[a..b].iter().all(|&x| x == want), "mip {l} reads {:#x}, not {want:#x}", memory.bytes()[a]);
+    }
+    let after = m.sparse_stats();
+    // 512 x 512 RGBA8 in 64 x 64 tiles has its tail from mip 4: mip 3 and the tail.
+    assert_eq!(after.maps - before.maps, 2, "only the written subresources are mapped");
+    assert_eq!(after.mapped_bytes - before.mapped_bytes, 2 * 16384, "one tile for mip 3, one for the tail");
+    assert!(after.dense_bytes - before.dense_bytes >= 512 * 512 * 4, "its size as an ordinary texture is counted");
+    m.release(t.handle);
+    m.release(w.handle);
+}
+
+/// Tiles of a placement heap keep what the texture they were mapped to
+/// last held: a sparse subresource mapped for a write that covers part of
+/// it must read zero elsewhere, as an ordinary texture never written does.
+/// Then a whole-subresource zero upload with `sparse_unmap` gives its tiles
+/// back, it still reads zero, and writing it again maps it again.
+#[test]
+fn a_partly_written_sparse_subresource_reads_zero_elsewhere_and_unmaps_when_zeroed() {
+    let Some(m) = bridge("a_partly_written_sparse_subresource_reads_zero_elsewhere_and_unmaps_when_zeroed") else { return };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const IMAGE: u64 = 256 * 256 * 4;
+    const BACK: u64 = 512 << 10;
+    // Leave stale texels in heap tiles: write a whole mip, then let it go.
+    let Some(a) = sparse_texture(m, format::mtl::RGBA8_UNORM, 256, 1, 3) else { return };
+    memory.bytes()[..IMAGE as usize].fill(0xab);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, IMAGE, a.handle, 0, 0, [0; 3], [256, 256, 1]);
+    submit_and_wait(m, &mut s);
+    let mapped = m.sparse_stats().mapped_bytes;
+    m.release(a.handle);
+    assert_eq!(mapped - m.sparse_stats().mapped_bytes, 16 * 16384, "a released sparse texture's tiles are free again");
+
+    let Some(b) = sparse_texture(m, format::mtl::RGBA8_UNORM, 256, 1, 3) else { return };
+    memory.bytes()[..IMAGE as usize].fill(0x11);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, 64 * 1024, b.handle, 0, 0, [0; 3], [256, 64, 1]);
+    s.barrier();
+    s.download(b.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, BACK, 1024, IMAGE);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    let back = &memory.bytes()[BACK as usize..(BACK + IMAGE) as usize];
+    assert!(back[..64 * 1024].iter().all(|&x| x == 0x11), "the rows written");
+    assert!(back[64 * 1024..].iter().all(|&x| x == 0), "the rest of a newly mapped subresource reads zero, not stale tiles");
+
+    let before = m.sparse_stats();
+    memory.bytes()[..IMAGE as usize].fill(0);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, IMAGE, b.handle, 0, 0, [0; 3], [256, 256, 1]);
+    s.sparse_unmap(b.handle, 0, 0);
+    submit_and_wait(m, &mut s);
+    let mut s = Stream::default();
+    memory.bytes()[BACK as usize..(BACK + IMAGE) as usize].fill(0xee);
+    s.download(b.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, BACK, 1024, IMAGE);
+    submit_and_wait(m, &mut s);
+    let after = m.sparse_stats();
+    assert_eq!(after.unmaps - before.unmaps, 1);
+    assert_eq!(before.mapped_bytes - after.mapped_bytes, 16 * 16384, "the 16 tiles of mip 0 went back");
+    assert!(memory.bytes()[BACK as usize..(BACK + IMAGE) as usize].iter().all(|&x| x == 0), "unmapped, it reads zero");
+
+    memory.bytes()[..IMAGE as usize].fill(0x22);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, 1024, IMAGE, b.handle, 0, 0, [0; 3], [256, 256, 1]);
+    s.barrier();
+    s.download(b.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, BACK, 1024, IMAGE);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.sparse_stats().maps - after.maps, 1, "written again, it is mapped again");
+    assert!(memory.bytes()[BACK as usize..(BACK + IMAGE) as usize].iter().all(|&x| x == 0x22));
+    assert_eq!(m.errors(), 0);
+    m.release(b.handle);
+    m.release(w.handle);
+}
+
+/// A block-compressed sparse 2D array: slices map on their own, a slice's
+/// mip tail (several levels in one tile) reads zero in the levels nothing
+/// wrote, and a texture copy into a sparse texture (a GPU write) maps its
+/// destination and leaves the rest of it zero.
+#[test]
+fn a_compressed_sparse_array_maps_slices_tails_and_copy_destinations_alone() {
+    let Some(m) = bridge("a_compressed_sparse_array_maps_slices_tails_and_copy_destinations_alone") else { return };
+    let Some(t) = sparse_texture(m, format::mtl::BC1_RGBA, 256, 4, 9) else { return };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // BC1: 8 bytes a 4 x 4 block. Level 0: 64 x 64 blocks; level 3 (32 x 32): 8 x 8.
+    let (row0, image0) = (64u64 * 8, 64u64 * 64 * 8);
+    let (row3, image3) = (8u64 * 8, 8u64 * 8 * 8);
+    memory.bytes()[..image0 as usize].fill(0x5a);
+    memory.bytes()[0x1_0000..0x1_0000 + image3 as usize].fill(0x3c);
+    let mut s = Stream::default();
+    s.upload(w.handle, 0, row0, image0, t.handle, 0, 2, [0; 3], [256, 256, 1]);
+    s.upload(w.handle, 0x1_0000, row3, image3, t.handle, 3, 1, [0; 3], [32, 32, 1]);
+    s.barrier();
+    // A 64 x 64 texel copy from slice 2 into slice 0 at (64, 64).
+    s.copy_texture((t.handle, 0, 2), [0; 3], [64, 64, 1], (t.handle, 0, 0), [64, 64, 0]);
+    s.barrier();
+    const BACK: u64 = 0x4_0000;
+    let reads: [(u32, u32, u32, u64, u64); 6] =
+        [(2, 0, 256, row0, image0), (0, 0, 256, row0, image0), (1, 3, 32, row3, image3), (1, 2, 64, 16 * 8, 16 * 16 * 8), (3, 3, 32, row3, image3), (1, 0, 256, row0, image0)];
+    let mut at = BACK;
+    let mut spans = Vec::new();
+    for &(slice, level, n, row, image) in &reads {
+        s.download(t.handle, level, slice, [0; 3], [n, n, 1], w.handle, at, row, image);
+        spans.push((at as usize, (at + image) as usize));
+        at += image;
+    }
+    memory.bytes()[BACK as usize..at as usize].fill(0xee);
+    submit_and_wait(m, &mut s);
+    assert_eq!(m.errors(), 0);
+    let b = memory.bytes();
+    let read = |k: usize| &b[spans[k].0..spans[k].1];
+    assert!(read(0).iter().all(|&x| x == 0x5a), "slice 2, level 0: written");
+    assert!(read(2).iter().all(|&x| x == 0x3c), "slice 1, level 3 (in the tail): written");
+    assert!(read(3).iter().all(|&x| x == 0), "slice 1, level 2: shares nothing written");
+    assert!(read(4).iter().all(|&x| x == 0), "slice 3: nothing written");
+    assert!(read(5).iter().all(|&x| x == 0), "slice 1, level 0: nothing written");
+    // Slice 0, level 0: blocks 16..32 of rows 16..32 hold the copy, the rest zero.
+    let copied = read(1);
+    for by in 0..64usize {
+        for bx in 0..64usize {
+            let inside = (16..32).contains(&bx) && (16..32).contains(&by);
+            let block = &copied[(by * 64 + bx) * 8..(by * 64 + bx) * 8 + 8];
+            assert!(block.iter().all(|&x| x == if inside { 0x5a } else { 0 }), "slice 0 block ({bx}, {by}) after the copy");
+        }
+    }
+    m.release(t.handle);
+    m.release(w.handle);
+}
+
+/// Through MacBox's own upload path (`MACBOX_TEX_SPARSE=1`): a title
+/// texture whose fine mips hold zeros gets memory only for the mips with
+/// data, reads as before, and a mip the title clears again gives its
+/// memory back.
+#[test]
+fn a_title_texture_with_empty_fine_mips_maps_only_the_mips_it_fills() {
+    let Some(m) = bridge("a_title_texture_with_empty_fine_mips_maps_only_the_mips_it_fills") else { return };
+    const RGBA8_UNORM: u32 = 28;
+    texture::SPARSE_FOR_TESTS.with(|f| f.set(Some(true)));
+    let resource = crate::resource::test_texture_mips(256, 256, RGBA8_UNORM, 0, 9);
+    let t = texture::texture(resource).expect("Metal texture");
+    texture::SPARSE_FOR_TESTS.with(|f| f.set(None));
+    if !t.sparse {
+        eprintln!("placement sparse textures are not available here; nothing to check");
+        return;
+    }
+    let (memory, desc) = crate::resource::texture_memory(resource).expect("title memory");
+    let len = (0..t.mips as usize).map(|sub| t.span_of(sub).1).max().unwrap();
+    // SAFETY: the texture's memory, `len` bytes from its start.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), len) };
+    bytes.fill(0);
+    for mip in 2..t.mips as usize {
+        let (a, b) = t.span_of(mip);
+        for (i, x) in bytes[a..b].iter_mut().enumerate() {
+            *x = (i % 251) as u8 + 1;
+        }
+    }
+    assert_eq!(desc.mip_levels, 9);
+    let out = Memory::new(1 << 20);
+    let w = m.wrap(out.at, out.len).unwrap();
+    let read = |frame: u64| -> (Vec<u8>, Vec<u8>) {
+        let mut s = Stream::default();
+        let staging = t.refresh(frame, &mut s);
+        s.barrier();
+        s.download(t.handle, 0, 0, [0; 3], [256, 256, 1], w.handle, 0, 1024, 256 * 1024);
+        s.download(t.handle, 2, 0, [0; 3], [64, 64, 1], w.handle, 0x8_0000, 256, 64 * 256);
+        out.bytes().fill(0xee);
+        submit_and_wait(m, &mut s);
+        drop(staging);
+        (out.bytes()[..256 * 1024].to_vec(), out.bytes()[0x8_0000..0x8_0000 + 64 * 256].to_vec())
+    };
+    let before = m.sparse_stats();
+    let (mip0, mip2) = read(1);
+    let after = m.sparse_stats();
+    assert!(mip0.iter().all(|&x| x == 0), "mip 0 is zero in the title's memory and reads zero");
+    assert!(mip2.iter().any(|&x| x != 0), "mip 2 holds the title's texels");
+    // 256 x 256 RGBA8 has its tail from mip 3: mip 2 and the tail are mapped, mips 0 and 1 not.
+    assert_eq!(after.maps - before.maps, 2, "only the mips with data take memory");
+    assert_eq!(m.errors(), 0);
+    let (a, b) = t.span_of(2);
+    bytes[a..b].fill(0);
+    let (_, mip2) = read(2);
+    let later = m.sparse_stats();
+    assert!(mip2.iter().all(|&x| x == 0), "cleared by the title, mip 2 reads zero");
+    assert_eq!(later.unmaps - after.unmaps, 1, "and gives its tile back");
+    assert_eq!(m.errors(), 0);
+    m.release(w.handle);
+}

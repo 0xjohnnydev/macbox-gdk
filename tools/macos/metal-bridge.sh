@@ -406,6 +406,10 @@ static os_unfair_lock gstats_gap_lock = OS_UNFAIR_LOCK_INIT;
 // texture, heap); each add is memory the kernel wires before the GPU uses it.
 static _Atomic u64 churn_n[2][4], churn_b[2][4];
 
+// Used and allocated bytes of the private texture, render-target and buffer
+// heap pools, for the stats line (defined with the pools).
+static void heap_pool_usage(u64 used[3], u64 size[3]);
+
 // Host time of the last commit of title work, under `submit_lock`.
 static double last_commit_at;
 
@@ -624,11 +628,15 @@ static void stats_maybe_report_locked(void)
                 b[r][k] = atomic_exchange(&churn_b[r][k], 0);
             }
         const double m = 1.0 / 1048576.0;
+        u64 hu[3], hs[3];
+        heap_pool_usage(hu, hs);
         fprintf(stderr,
                 "macbox_metal: residency churn (%.1fs): added wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
-                "removed wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM\n",
+                "removed wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
+                "heaps used tex=%.0f/%.0fM rt=%.0f/%.0fM buf=%.0f/%.0fM\n",
                 dt_ns * 1e-9, n[0][0], b[0][0] * m, n[0][1], b[0][1] * m, n[0][2], b[0][2] * m, n[0][3], b[0][3] * m,
-                n[1][0], b[1][0] * m, n[1][1], b[1][1] * m, n[1][2], b[1][2] * m, n[1][3], b[1][3] * m);
+                n[1][0], b[1][0] * m, n[1][1], b[1][1] * m, n[1][2], b[1][2] * m, n[1][3], b[1][3] * m,
+                hu[0] * m, hs[0] * m, hu[1] * m, hs[1] * m, hu[2] * m, hs[2] * m);
     }
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
@@ -5664,6 +5672,27 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             [pool removeObjectAtIndex:(NSUInteger)k];
         }
     }
+}
+
+static void heap_pool_usage(u64 used[3], u64 size[3])
+{
+    NSMutableArray<id<MTLHeap>> *pools[3];
+    for (int k = 0; k < 3; k++) used[k] = size[k] = 0;
+    os_unfair_lock_lock(&tex_heap_lock);
+    pools[0] = tex_heaps;
+    pools[1] = rt_heaps;
+    for (int k = 0; k < 2; k++)
+        for (id<MTLHeap> h in pools[k]) {
+            used[k] += (u64)h.usedSize;
+            size[k] += (u64)h.allocatedSize;
+        }
+    os_unfair_lock_unlock(&tex_heap_lock);
+    os_unfair_lock_lock(&buf_heap_lock);
+    for (id<MTLHeap> h in buf_heaps) {
+        used[2] += (u64)h.usedSize;
+        size[2] += (u64)h.allocatedSize;
+    }
+    os_unfair_lock_unlock(&buf_heap_lock);
 }
 
 static void prune_empty_tex_heaps(void)

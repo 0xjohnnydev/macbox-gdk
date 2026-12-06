@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1267,7 +1267,7 @@ struct mfx_fg_entry {
     u64 last_use;
     __strong id interp; // id<MTLFXFrameInterpolator> on macOS 26+
 };
-#define MFX_FG_CACHE_CAP 4
+#define MFX_FG_CACHE_CAP 8
 static struct mfx_fg_entry mfx_fg_cache[MFX_FG_CACHE_CAP];
 static u64 mfx_fg_use_clock;
 #endif
@@ -1280,6 +1280,10 @@ static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
 static u64 fg_mv_w, fg_mv_h, fg_mv_fmt, fg_mv_usage;
+static id<MTLTexture> fg_cmd_depth;
+static u64 fg_cmd_depth_w, fg_cmd_depth_h, fg_cmd_depth_fmt, fg_cmd_depth_usage;
+static id<MTLTexture> fg_cmd_motion;
+static u64 fg_cmd_mv_w, fg_cmd_mv_h, fg_cmd_mv_fmt, fg_cmd_mv_usage;
 static id<MTLTexture> fg_prev_color;
 static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;
 static id<MTLTexture> fg_curr_color;
@@ -1288,14 +1292,15 @@ static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
+static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;
 static int fg_need_reset = 1;
 static u64 fg_interp_count;
-static id<MTLComputePipelineState> fg_depth_pso;
-static int fg_depth_pso_failed;
+static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
+static int fg_snap_pso_failed;
 
 static int mfx_is_depth_format(MTLPixelFormat f)
 {
@@ -1336,30 +1341,254 @@ static void mfx_fg_init(void)
     }
 }
 
-static id<MTLComputePipelineState> mfx_depth_r32f_pipeline(void)
+struct fg_snap_args {
+    uint32_t dst_w, dst_h;
+    uint32_t src_w, src_h;
+    float mv_sx, mv_sy;
+    uint32_t depth_rev, _pad;
+};
+
+// Combined single-pass compute pipeline for MetalFX Frame Interpolation:
+// resamples active DRS rect `src_w x src_h` into fixed `dst_w x dst_h` (avoiding
+// per-DRS-step texture/residency/interpolator churn), converts depth to R32Float,
+// skips far-sky sentinels in O(1), inpaints non-sky sentinel MVs (e.g. -10000.0)
+// from the closest-depth valid neighbor (3x3 first, 7x7 fallback), applies
+// depth-first 4-neighbor foreground velocity dilation on silhouette edges, and
+// attenuates border-exiting MVs when `p + 0.5*mv` hits a closer occluder or
+// divergent perspective flow.
+static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
 {
-    if (fg_depth_pso || fg_depth_pso_failed || !device) return fg_depth_pso;
+    int idx = depth_is_r32f ? 1 : 0;
+    if (fg_snap_pso[idx] || fg_snap_pso_failed || !device) return fg_snap_pso[idx];
     static NSString *const src =
         @"#include <metal_stdlib>\n"
         @"using namespace metal;\n"
-        @"kernel void depth_to_r32f(\n"
-        @"    depth2d<float, access::read> src [[texture(0)]],\n"
-        @"    texture2d<float, access::write> dst [[texture(1)]],\n"
+        @"struct FgSnapArgs { uint dst_w; uint dst_h; uint src_w; uint src_h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; };\n"
+        @"static inline bool mv_is_bad(float4 mv, FgSnapArgs a) {\n"
+        @"    float2 px = mv.xy * float2(a.mv_sx, a.mv_sy);\n"
+        @"    return !isfinite(mv.x) || !isfinite(mv.y)\n"
+        @"        || fabs(mv.x) > 4096.0f || fabs(mv.y) > 4096.0f\n"
+        @"        || fabs(px.x) > float(a.src_w) || fabs(px.y) > float(a.src_h);\n"
+        @"}\n"
+        @"static inline bool depth_is_closer(float cand, float cur, uint depth_rev) {\n"
+        @"    return depth_rev != 0u ? (cand > cur) : (cand < cur);\n"
+        @"}\n"
+        @"static inline bool depth_closer_margin(float cand, float cur, uint depth_rev) {\n"
+        @"    if (depth_rev != 0u) return cand > cur * 1.05f + 1e-5f;\n"
+        @"    return (1.0f - cand) > (1.0f - cur) * 1.05f + 1e-5f;\n"
+        @"}\n"
+        @"static inline bool is_far_sky(float d, uint depth_rev) {\n"
+        @"    return depth_rev != 0u ? (d <= 1e-6f) : (d >= 1.0f - 1e-6f);\n"
+        @"}\n"
+        @"static inline float border_exit_t(float2 p, float2 mv_px, FgSnapArgs a) {\n"
+        @"    float2 h = -0.5f * mv_px;\n"
+        @"    float margin = min(2.0f, 0.125f * float(min(a.src_w, a.src_h)));\n"
+        @"    float2 lo = float2(margin);\n"
+        @"    float2 hi = float2(float(a.src_w) - 1.0f - margin, float(a.src_h) - 1.0f - margin);\n"
+        @"    float t = 1.0f;\n"
+        @"    if (p.x + h.x < lo.x && h.x < -1e-4f) t = min(t, max(0.0f, (lo.x - p.x) / h.x));\n"
+        @"    if (p.x + h.x > hi.x && h.x >  1e-4f) t = min(t, max(0.0f, (hi.x - p.x) / h.x));\n"
+        @"    if (p.y + h.y < lo.y && h.y < -1e-4f) t = min(t, max(0.0f, (lo.y - p.y) / h.y));\n"
+        @"    if (p.y + h.y > hi.y && h.y >  1e-4f) t = min(t, max(0.0f, (hi.y - p.y) / h.y));\n"
+        @"    return t;\n"
+        @"}\n"
+        @"kernel void fg_snap_depth_mv(\n"
+        @"    depth2d<float, access::read> src_d [[texture(0)]],\n"
+        @"    texture2d<float, access::read> src_m [[texture(1)]],\n"
+        @"    texture2d<float, access::write> dst_d [[texture(2)]],\n"
+        @"    texture2d<float, access::write> dst_m [[texture(3)]],\n"
+        @"    constant FgSnapArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
-        @"    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
-        @"    dst.write(float4(src.read(gid), 0.0f, 0.0f, 1.0f), gid);\n"
+        @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
+        @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
+        @"        ? gid\n"
+        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
+        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"    float d0 = src_d.read(sp);\n"
+        @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
+        @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
+        @"    float4 m0 = src_m.read(sp);\n"
+        @"    bool bad = mv_is_bad(m0, a);\n"
+        @"    if (bad && is_far_sky(d_clean, a.depth_rev)) {\n"
+        @"        dst_m.write(float4(0.0f), gid);\n"
+        @"        return;\n"
+        @"    }\n"
+        @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
+        @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
+        @"    int sx = int(sp.x), sy = int(sp.y);\n"
+        @"    int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
+        @"    if (!bad) {\n"
+        @"        uint2 n4[4] = {\n"
+        @"            uint2(uint(max(0, sx - 1)), sp.y),\n"
+        @"            uint2(uint(min(sw, sx + 1)), sp.y),\n"
+        @"            uint2(sp.x, uint(max(0, sy - 1))),\n"
+        @"            uint2(sp.x, uint(min(sh, sy + 1))),\n"
+        @"        };\n"
+        @"        for (int k = 0; k < 4; k++) {\n"
+        @"            float nd = src_d.read(n4[k]);\n"
+        @"            if (isfinite(nd) && depth_closer_margin(nd, best_d, a.depth_rev)) {\n"
+        @"                float4 nm = src_m.read(n4[k]);\n"
+        @"                if (!mv_is_bad(nm, a)) { best_d = nd; best_m = nm; }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    } else {\n"
+        @"        bool found = false;\n"
+        @"        int x0 = max(0, sx - 1), x1 = min(sw, sx + 1);\n"
+        @"        int y0 = max(0, sy - 1), y1 = min(sh, sy + 1);\n"
+        @"        for (int ny = y0; ny <= y1; ny++) {\n"
+        @"            for (int nx = x0; nx <= x1; nx++) {\n"
+        @"                uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                float nd = src_d.read(np);\n"
+        @"                if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                float4 nm = src_m.read(np);\n"
+        @"                if (mv_is_bad(nm, a)) continue;\n"
+        @"                best_d = nd; best_m = nm; found = true;\n"
+        @"            }\n"
+        @"        }\n"
+        @"        if (!found) {\n"
+        @"            int bx0 = max(0, sx - 3), bx1 = min(sw, sx + 3);\n"
+        @"            int by0 = max(0, sy - 3), by1 = min(sh, sy + 3);\n"
+        @"            for (int ny = by0; ny <= by1; ny++) {\n"
+        @"                for (int nx = bx0; nx <= bx1; nx++) {\n"
+        @"                    if (abs(nx - sx) <= 1 && abs(ny - sy) <= 1) continue;\n"
+        @"                    uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                    float nd = src_d.read(np);\n"
+        @"                    if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                    float4 nm = src_m.read(np);\n"
+        @"                    if (mv_is_bad(nm, a)) continue;\n"
+        @"                    best_d = nd; best_m = nm;\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    float2 mv_s = float2(a.mv_sx, a.mv_sy);\n"
+        @"    float2 mv_px = best_m.xy * mv_s;\n"
+        @"    float bt = border_exit_t(float2(sp), mv_px, a);\n"
+        @"    if (bt < 1.0f) {\n"
+        @"        float2 max_p = float2(float(a.src_w - 1u), float(a.src_h - 1u));\n"
+        @"        uint2 p1 = uint2(clamp(float2(sp) + 0.5f * mv_px, float2(0.0f), max_p));\n"
+        @"        uint2 p2 = uint2(clamp(float2(sp) + 0.25f * mv_px, float2(0.0f), max_p));\n"
+        @"        float dp1 = src_d.read(p1);\n"
+        @"        float dp2 = src_d.read(p2);\n"
+        @"        float4 pm1 = src_m.read(p1);\n"
+        @"        float4 pm2 = src_m.read(p2);\n"
+        @"        bool occl = !isfinite(dp1) || !isfinite(dp2) || mv_is_bad(pm1, a) || mv_is_bad(pm2, a)\n"
+        @"            || depth_closer_margin(dp1, best_d, a.depth_rev)\n"
+        @"            || depth_closer_margin(dp2, best_d, a.depth_rev);\n"
+        @"        float mv_mag = length(mv_px);\n"
+        @"        float mv_diff = max(length(pm1.xy * mv_s - mv_px), length(pm2.xy * mv_s - mv_px));\n"
+        @"        float mismatch = mv_diff / max(mv_mag, 1.0f);\n"
+        @"        float w_clamp = occl ? 1.0f : clamp((mismatch - 0.04f) / 0.10f, 0.0f, 1.0f);\n"
+        @"        best_m.xy *= (1.0f - w_clamp * (1.0f - bt));\n"
+        @"    }\n"
+        @"    dst_m.write(best_m, gid);\n"
+        @"}\n"
+        @"kernel void fg_snap_r32f_mv(\n"
+        @"    texture2d<float, access::read> src_d [[texture(0)]],\n"
+        @"    texture2d<float, access::read> src_m [[texture(1)]],\n"
+        @"    texture2d<float, access::write> dst_d [[texture(2)]],\n"
+        @"    texture2d<float, access::write> dst_m [[texture(3)]],\n"
+        @"    constant FgSnapArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
+        @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
+        @"        ? gid\n"
+        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
+        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"    float d0 = src_d.read(sp).r;\n"
+        @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
+        @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
+        @"    float4 m0 = src_m.read(sp);\n"
+        @"    bool bad = mv_is_bad(m0, a);\n"
+        @"    if (bad && is_far_sky(d_clean, a.depth_rev)) {\n"
+        @"        dst_m.write(float4(0.0f), gid);\n"
+        @"        return;\n"
+        @"    }\n"
+        @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
+        @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
+        @"    int sx = int(sp.x), sy = int(sp.y);\n"
+        @"    int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
+        @"    if (!bad) {\n"
+        @"        uint2 n4[4] = {\n"
+        @"            uint2(uint(max(0, sx - 1)), sp.y),\n"
+        @"            uint2(uint(min(sw, sx + 1)), sp.y),\n"
+        @"            uint2(sp.x, uint(max(0, sy - 1))),\n"
+        @"            uint2(sp.x, uint(min(sh, sy + 1))),\n"
+        @"        };\n"
+        @"        for (int k = 0; k < 4; k++) {\n"
+        @"            float nd = src_d.read(n4[k]).r;\n"
+        @"            if (isfinite(nd) && depth_closer_margin(nd, best_d, a.depth_rev)) {\n"
+        @"                float4 nm = src_m.read(n4[k]);\n"
+        @"                if (!mv_is_bad(nm, a)) { best_d = nd; best_m = nm; }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    } else {\n"
+        @"        bool found = false;\n"
+        @"        int x0 = max(0, sx - 1), x1 = min(sw, sx + 1);\n"
+        @"        int y0 = max(0, sy - 1), y1 = min(sh, sy + 1);\n"
+        @"        for (int ny = y0; ny <= y1; ny++) {\n"
+        @"            for (int nx = x0; nx <= x1; nx++) {\n"
+        @"                uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                float nd = src_d.read(np).r;\n"
+        @"                if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                float4 nm = src_m.read(np);\n"
+        @"                if (mv_is_bad(nm, a)) continue;\n"
+        @"                best_d = nd; best_m = nm; found = true;\n"
+        @"            }\n"
+        @"        }\n"
+        @"        if (!found) {\n"
+        @"            int bx0 = max(0, sx - 3), bx1 = min(sw, sx + 3);\n"
+        @"            int by0 = max(0, sy - 3), by1 = min(sh, sy + 3);\n"
+        @"            for (int ny = by0; ny <= by1; ny++) {\n"
+        @"                for (int nx = bx0; nx <= bx1; nx++) {\n"
+        @"                    if (abs(nx - sx) <= 1 && abs(ny - sy) <= 1) continue;\n"
+        @"                    uint2 np = uint2(uint(nx), uint(ny));\n"
+        @"                    float nd = src_d.read(np).r;\n"
+        @"                    if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"                    float4 nm = src_m.read(np);\n"
+        @"                    if (mv_is_bad(nm, a)) continue;\n"
+        @"                    best_d = nd; best_m = nm;\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    float2 mv_s = float2(a.mv_sx, a.mv_sy);\n"
+        @"    float2 mv_px = best_m.xy * mv_s;\n"
+        @"    float bt = border_exit_t(float2(sp), mv_px, a);\n"
+        @"    if (bt < 1.0f) {\n"
+        @"        float2 max_p = float2(float(a.src_w - 1u), float(a.src_h - 1u));\n"
+        @"        uint2 p1 = uint2(clamp(float2(sp) + 0.5f * mv_px, float2(0.0f), max_p));\n"
+        @"        uint2 p2 = uint2(clamp(float2(sp) + 0.25f * mv_px, float2(0.0f), max_p));\n"
+        @"        float dp1 = src_d.read(p1).r;\n"
+        @"        float dp2 = src_d.read(p2).r;\n"
+        @"        float4 pm1 = src_m.read(p1);\n"
+        @"        float4 pm2 = src_m.read(p2);\n"
+        @"        bool occl = !isfinite(dp1) || !isfinite(dp2) || mv_is_bad(pm1, a) || mv_is_bad(pm2, a)\n"
+        @"            || depth_closer_margin(dp1, best_d, a.depth_rev)\n"
+        @"            || depth_closer_margin(dp2, best_d, a.depth_rev);\n"
+        @"        float mv_mag = length(mv_px);\n"
+        @"        float mv_diff = max(length(pm1.xy * mv_s - mv_px), length(pm2.xy * mv_s - mv_px));\n"
+        @"        float mismatch = mv_diff / max(mv_mag, 1.0f);\n"
+        @"        float w_clamp = occl ? 1.0f : clamp((mismatch - 0.04f) / 0.10f, 0.0f, 1.0f);\n"
+        @"        best_m.xy *= (1.0f - w_clamp * (1.0f - bt));\n"
+        @"    }\n"
+        @"    dst_m.write(best_m, gid);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"depth_to_r32f"] : nil;
-    fg_depth_pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-    if (!fg_depth_pso) {
-        fg_depth_pso_failed = 1;
-        fprintf(stderr, "macbox_metal: depth_to_r32f pipeline failed: %s\n",
+    NSString *names[2] = { @"fg_snap_depth_mv", @"fg_snap_r32f_mv" };
+    for (int i = 0; i < 2; i++) {
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
+        fg_snap_pso[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+    }
+    if (!fg_snap_pso[0] || !fg_snap_pso[1]) {
+        fg_snap_pso_failed = 1;
+        fprintf(stderr, "macbox_metal: fg_snap pipeline failed: %s\n",
                 err.localizedDescription.UTF8String ?: "?");
     }
-    return fg_depth_pso;
+    return fg_snap_pso[idx];
 }
 
 static id<MTLTexture> mfx_ensure_private_tex(
@@ -1615,9 +1844,9 @@ static NTSTATUS present(void *p)
                                     double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
                                     fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
                                 }
-                                float dt = (float)elapsed_s;
-                                if (dt < 0.008f) dt = 0.008f;
-                                if (dt > 0.125f) dt = 0.125f;
+                                float dt = (fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
+                                if (dt < 0.004f) dt = 0.004f;
+                                if (dt > 0.25f) dt = 0.25f;
                                 double half_dt = fg_ema_dt * 0.35;
                                 if (half_dt < 0.004) half_dt = 0.004;
                                 if (half_dt > 0.014) half_dt = 0.014;
@@ -1626,6 +1855,9 @@ static NTSTATUS present(void *p)
                                 // pixel units and internally scales to outputWidth x outputHeight.
                                 float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
                                 float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
+                                float near_p = (isfinite(fg_snap_near) && fg_snap_near > 0.0f) ? fg_snap_near : 0.1f;
+                                float far_p = (isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
+                                float fov_d = (isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
@@ -1656,9 +1888,9 @@ static NTSTATUS present(void *p)
                                 fg.jitterOffsetX = 0.0f;
                                 fg.jitterOffsetY = 0.0f;
                                 fg.deltaTime = dt;
-                                fg.nearPlane = 0.1f;
-                                fg.farPlane = 1000.0f;
-                                fg.fieldOfView = 60.0f;
+                                fg.nearPlane = near_p;
+                                fg.farPlane = far_p;
+                                fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
                                 fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
@@ -1675,9 +1907,10 @@ static NTSTATUS present(void *p)
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
-                                            "macbox_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, drawable=%lux%lu)\n",
+                                            "macbox_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                             (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
+                                            near_p, far_p, fov_d, dt,
                                             (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
                                 }
 
@@ -3173,6 +3406,7 @@ static id<MTLTexture> mfx_out;
 static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
+static id<MTLTexture> mfx_unit_exp;
 
 // MetalFX temporal upscaling needs a process with a valid code signature.
 // Without one the Neural Engine refuses to compile the scaler's model. After
@@ -3237,6 +3471,26 @@ static id<MTLTexture> ensure_mfx_exp(void)
     mfx_exp = [device newTextureWithDescriptor:d];
     if (mfx_exp) make_resident(mfx_exp);
     return mfx_exp;
+}
+
+// A 1x1 R16Float exposure texture holding 1.0h. MetalFX's autoExposureEnabled
+// writes an all-zero black frame whenever the HDR color input contains any
+// +Inf texel; passing a constant 1.0 exposure texture avoids that blackout.
+static id<MTLTexture> ensure_mfx_unit_exp(void)
+{
+    if (mfx_unit_exp) return mfx_unit_exp;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                                 width:1 height:1 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    d.usage = MTLTextureUsageShaderRead;
+    mfx_unit_exp = [device newTextureWithDescriptor:d];
+    if (mfx_unit_exp) {
+        uint16_t one = 0x3c00u; // 1.0 in IEEE-754 binary16
+        [mfx_unit_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+        make_resident(mfx_unit_exp);
+    }
+    return mfx_unit_exp;
 }
 
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
@@ -4651,7 +4905,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_TEMPORAL_UPSCALE: {
-                if (len != 15) { ok = 0; break; }
+                if (len != 16) { ok = 0; break; }
                 id<MTLTexture> color_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> depth_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> motion_tex = o[2] ? OBJ(o[2]) : nil;
@@ -4670,6 +4924,10 @@ static NTSTATUS submit(void *p)
                 float pre_exp = as_float(o[11] & 0xffffffffull);
                 float sharpness = as_float(o[11] >> 32);
                 u64 uflags = o[12];
+                float cam_near = as_float(o[13] & 0xffffffffull);
+                float cam_far = as_float(o[13] >> 32);
+                float cam_fov = as_float(o[14] & 0xffffffffull);
+                float cam_dt = as_float(o[14] >> 32);
                 int umode = (int)((uflags >> 18) & 3ull); // 0=temporal, 1=spatial, 2=bilinear
                 int reset = (uflags & (1ull << 16)) != 0;
                 int enable_sharpen = (uflags & (1ull << 17)) != 0;
@@ -4677,10 +4935,13 @@ static NTSTATUS submit(void *p)
                 static float env_j_sign_x = 1.0f, env_j_sign_y = 1.0f;
                 static float env_mv_sign_x = 1.0f, env_mv_sign_y = 1.0f;
                 static float env_sharp = -1.0f;
+                static int env_auto_exp = 0;
                 if (!env_init) {
                     env_init = 1;
                     const char *s = getenv("MACBOX_METALFX_SHARPNESS");
                     if (s && s[0]) env_sharp = strtof(s, NULL);
+                    const char *ae = getenv("MACBOX_METALFX_AUTO_EXPOSURE");
+                    if (ae && strcmp(ae, "1") == 0) env_auto_exp = 1;
                     const char *js = getenv("MACBOX_METALFX_JITTER_SIGN");
                     if (js && js[0]) {
                         if (strcmp(js, "-1") == 0 || strcmp(js, "--") == 0) { env_j_sign_x = -1.0f; env_j_sign_y = -1.0f; }
@@ -4710,7 +4971,12 @@ static NTSTATUS submit(void *p)
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
                     && mfx_temporal_allowed()) {
-                    int auto_exp = ((uflags & 0x20ull) != 0) || !exp_tex;
+                    // Use explicit title exposure when supplied without AUTO_EXPOSURE;
+                    // otherwise default to a 1x1 unit R16Float exposure (autoExposureEnabled=NO)
+                    // because MetalFX auto-exposure blacks out frames containing any +Inf texel.
+                    int title_wants_auto = ((uflags & 0x20ull) != 0) || !exp_tex;
+                    id<MTLTexture> unit_exp = (!env_auto_exp && title_wants_auto) ? ensure_mfx_unit_exp() : nil;
+                    int auto_exp = title_wants_auto && (env_auto_exp || !unit_exp);
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
@@ -4792,22 +5058,26 @@ static NTSTATUS submit(void *p)
                         id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
-                            if (!auto_exp && exp_tex) {
-                                if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
-                                    exp_r16 = exp_tex;
-                                } else {
-                                    exp_r16 = ensure_mfx_exp();
-                                    id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
-                                    if (exp_r16 && ep) {
-                                        COMPUTE
-                                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                        [compute setComputePipelineState:ep];
-                                        RESET_COMPUTE_CACHE();
-                                        [compute setTexture:exp_tex atIndex:0];
-                                        [compute setTexture:exp_r16 atIndex:1];
-                                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                                        compute_dirty = 1;
+                            if (!auto_exp) {
+                                if (!title_wants_auto && exp_tex) {
+                                    if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
+                                        exp_r16 = exp_tex;
+                                    } else {
+                                        exp_r16 = ensure_mfx_exp();
+                                        id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
+                                        if (exp_r16 && ep) {
+                                            COMPUTE
+                                            if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                            [compute setComputePipelineState:ep];
+                                            RESET_COMPUTE_CACHE();
+                                            [compute setTexture:exp_tex atIndex:0];
+                                            [compute setTexture:exp_r16 atIndex:1];
+                                            [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                            compute_dirty = 1;
+                                        }
                                     }
+                                } else {
+                                    exp_r16 = unit_exp;
                                 }
                             }
                             FLUSH_PRE_MFX();
@@ -4876,59 +5146,71 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
-                // Snapshot exact depth (as R32Float) and motion vectors for live
-                // MetalFX Frame Interpolation (`MACBOX_METALFX_FG=1`) before later
-                // passes can reuse or clear those transient textures. Keep the largest
-                // viewport snapshot per frame so smaller secondary passes don't clobber it.
+                // Snapshot active-rect depth (as R32Float) and sanitized motion vectors
+                // in a single compute pass for live MetalFX Frame Interpolation
+                // (`MACBOX_METALFX_FG=1`) before later passes can reuse or clear those
+                // transient textures. Keep snapshot textures at fixed `depth_tex`
+                // dimensions and resample active DRS `sw x sh` inside the shader so DRS
+                // changes never trigger texture reallocation, residency commits, or
+                // MTLFXFrameInterpolator recreation. Keep the largest viewport per frame.
                 if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
                     && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
-                    && depth_tex.width >= 64 && depth_tex.height >= 64) {
-                    NSUInteger sw = depth_tex.width, sh = depth_tex.height;
+                    && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
+                    && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
+                    NSUInteger dw = depth_tex.width, dh = depth_tex.height;
+                    NSUInteger sw = (in_w > 0 && (NSUInteger)in_w <= dw) ? (NSUInteger)in_w : dw;
+                    NSUInteger sh = (in_h > 0 && (NSUInteger)in_h <= dh) ? (NSUInteger)in_h : dh;
+                    int depth_is_r32f = (depth_tex.pixelFormat == MTLPixelFormatR32Float);
+                    int depth_ok = depth_is_r32f || mfx_is_depth_format(depth_tex.pixelFormat);
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
-                    if (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h) {
-                        if (!cb_retain) cb_retain = [NSMutableArray new];
-                        id<MTLTexture> snap_d = mfx_ensure_private_tex(
-                            &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
-                            sw, sh, MTLPixelFormatR32Float,
-                            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                        id<MTLTexture> snap_m = mfx_ensure_private_tex(
-                            &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
-                            sw, sh, motion_tex.pixelFormat, MTLTextureUsageShaderRead, cb_retain);
-                        if (snap_d && snap_m) {
-                            int d_ok = 0;
-                            if (depth_tex.pixelFormat == MTLPixelFormatR32Float) {
-                                BLIT
-                                [blit copyFromTexture:depth_tex sourceSlice:0 sourceLevel:0
-                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(sw, sh, 1)
-                                            toTexture:snap_d destinationSlice:0 destinationLevel:0
-                                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                d_ok = 1;
-                            } else if ((depth_tex.usage & MTLTextureUsageShaderRead) != 0
-                                       && mfx_is_depth_format(depth_tex.pixelFormat)) {
-                                id<MTLComputePipelineState> dpso = mfx_depth_r32f_pipeline();
-                                if (dpso) {
-                                    COMPUTE
-                                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                    [compute setComputePipelineState:dpso];
-                                    RESET_COMPUTE_CACHE();
-                                    [compute setTexture:depth_tex atIndex:0];
-                                    [compute setTexture:snap_d atIndex:1];
-                                    [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
-                                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                                    compute_dirty = 1;
-                                    d_ok = 1;
-                                }
-                            }
-                            if (d_ok) {
-                                BLIT
-                                [blit copyFromTexture:motion_tex sourceSlice:0 sourceLevel:0
-                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(sw, sh, 1)
-                                            toTexture:snap_m destinationSlice:0 destinationLevel:0
-                                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                fg_snap_w = sw;
-                                fg_snap_h = sh;
-                                fg_snap_mv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
-                                fg_snap_mv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                    if (depth_ok && sw >= 64 && sh >= 64
+                        && (!snap_active || (u64)dw * (u64)dh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
+                        id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
+                        if (spso) {
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            id<MTLTexture> snap_d = mfx_ensure_private_tex(
+                                &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
+                                dw, dh, MTLPixelFormatR32Float,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            id<MTLTexture> snap_m = mfx_ensure_private_tex(
+                                &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
+                                dw, dh, motion_tex.pixelFormat,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            if (snap_d && snap_m) {
+                                float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
+                                float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                struct fg_snap_args sa = {
+                                    (uint32_t)dw,
+                                    (uint32_t)dh,
+                                    (uint32_t)sw,
+                                    (uint32_t)sh,
+                                    fg_mv_scale_custom ? fg_mv_sx : smv_sx,
+                                    fg_mv_scale_custom ? fg_mv_sy : smv_sy,
+                                    (uflags & 0x8ull) != 0 ? 1u : 0u,
+                                    0u,
+                                };
+                                COMPUTE
+                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                [compute setComputePipelineState:spso];
+                                RESET_COMPUTE_CACHE();
+                                [compute setTexture:depth_tex atIndex:0];
+                                [compute setTexture:motion_tex atIndex:1];
+                                [compute setTexture:snap_d atIndex:2];
+                                [compute setTexture:snap_m atIndex:3];
+                                [compute setBytes:&sa length:sizeof(sa) atIndex:0];
+                                [compute dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                GPROF_TAG(3);
+                                // snap_d / snap_m are private bridge textures read only by present()
+                                // behind `fence`; the title never reads them, so don't dirty compute.
+                                fg_snap_w = dw;
+                                fg_snap_h = dh;
+                                fg_snap_mv_sx = smv_sx * ((float)dw / (float)sw);
+                                fg_snap_mv_sy = smv_sy * ((float)dh / (float)sh);
+                                fg_snap_near = cam_near;
+                                fg_snap_far = cam_far;
+                                fg_snap_fov = cam_fov;
+                                fg_snap_dt = cam_dt;
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
@@ -5062,22 +5344,69 @@ static NTSTATUS submit(void *p)
                         && prev_t.pixelFormat == color_t.pixelFormat
                         && motion_t.width == depth_t.width && motion_t.height == depth_t.height
                         && out_t.storageMode == MTLStorageModePrivate) {
+                        float cmd_mv_sx = as_float(o[7] & 0xffffffffu);
+                        float cmd_mv_sy = as_float(o[7] >> 32);
+                        id<MTLTexture> use_depth = depth_t;
+                        id<MTLTexture> use_motion = motion_t;
+                        int d_is_r32f = (depth_t.pixelFormat == MTLPixelFormatR32Float);
+                        if ((d_is_r32f || mfx_is_depth_format(depth_t.pixelFormat))
+                            && (depth_t.usage & MTLTextureUsageShaderRead) != 0
+                            && (motion_t.usage & MTLTextureUsageShaderRead) != 0) {
+                            id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(d_is_r32f);
+                            if (spso) {
+                                if (!cb_retain) cb_retain = [NSMutableArray new];
+                                id<MTLTexture> sd = mfx_ensure_private_tex(
+                                    &fg_cmd_depth, &fg_cmd_depth_w, &fg_cmd_depth_h, &fg_cmd_depth_fmt, &fg_cmd_depth_usage,
+                                    depth_t.width, depth_t.height, MTLPixelFormatR32Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                id<MTLTexture> sm = mfx_ensure_private_tex(
+                                    &fg_cmd_motion, &fg_cmd_mv_w, &fg_cmd_mv_h, &fg_cmd_mv_fmt, &fg_cmd_mv_usage,
+                                    motion_t.width, motion_t.height, motion_t.pixelFormat,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                if (sd && sm) {
+                                    struct fg_snap_args sa = {
+                                        (uint32_t)depth_t.width,
+                                        (uint32_t)depth_t.height,
+                                        (uint32_t)depth_t.width,
+                                        (uint32_t)depth_t.height,
+                                        isfinite(cmd_mv_sx) ? cmd_mv_sx : 1.0f,
+                                        isfinite(cmd_mv_sy) ? cmd_mv_sy : 1.0f,
+                                        depth_rev ? 1u : 0u,
+                                        0u,
+                                    };
+                                    COMPUTE
+                                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                    [compute setComputePipelineState:spso];
+                                    RESET_COMPUTE_CACHE();
+                                    [compute setTexture:depth_t atIndex:0];
+                                    [compute setTexture:motion_t atIndex:1];
+                                    [compute setTexture:sd atIndex:2];
+                                    [compute setTexture:sm atIndex:3];
+                                    [compute setBytes:&sa length:sizeof(sa) atIndex:0];
+                                    [compute dispatchThreadgroups:MTLSizeMake((depth_t.width + 15) / 16, (depth_t.height + 15) / 16, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                    compute_dirty = 1;
+                                    use_depth = sd;
+                                    use_motion = sm;
+                                }
+                            }
+                        }
                         MTLPixelFormat uifmt = ui_t ? ui_t.pixelFormat : MTLPixelFormatInvalid;
                         id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
-                            color_t.pixelFormat, depth_t.pixelFormat, motion_t.pixelFormat,
+                            color_t.pixelFormat, use_depth.pixelFormat, use_motion.pixelFormat,
                             uifmt, out_t.pixelFormat,
-                            depth_t.width, depth_t.height, out_t.width, out_t.height);
+                            use_depth.width, use_depth.height, out_t.width, out_t.height);
                         if (fg
                             && (color_t.usage & fg.colorTextureUsage) == fg.colorTextureUsage
-                            && (depth_t.usage & fg.depthTextureUsage) == fg.depthTextureUsage
-                            && (motion_t.usage & fg.motionTextureUsage) == fg.motionTextureUsage
+                            && (use_depth.usage & fg.depthTextureUsage) == fg.depthTextureUsage
+                            && (use_motion.usage & fg.motionTextureUsage) == fg.motionTextureUsage
                             && (out_t.usage & fg.outputTextureUsage) == fg.outputTextureUsage
                             && (!ui_t || (ui_t.usage & fg.uiTextureUsage) == fg.uiTextureUsage)) {
                             FLUSH_PRE_MFX();
                             fg.colorTexture = color_t;
                             fg.prevColorTexture = prev_t;
-                            fg.depthTexture = depth_t;
-                            fg.motionTexture = motion_t;
+                            fg.depthTexture = use_depth;
+                            fg.motionTexture = use_motion;
                             if (ui_t) {
                                 fg.uiTexture = ui_t;
                                 fg.uiTextureComposited = ui_comp ? YES : NO;
@@ -5086,8 +5415,8 @@ static NTSTATUS submit(void *p)
                                 fg.uiTextureComposited = NO;
                             }
                             fg.outputTexture = out_t;
-                            fg.motionVectorScaleX = as_float(o[7] & 0xffffffffu);
-                            fg.motionVectorScaleY = as_float(o[7] >> 32);
+                            fg.motionVectorScaleX = cmd_mv_sx;
+                            fg.motionVectorScaleY = cmd_mv_sy;
                             fg.jitterOffsetX = as_float(o[8] & 0xffffffffu);
                             fg.jitterOffsetY = as_float(o[8] >> 32);
                             float dt = as_float(o[9] & 0xffffffffu);

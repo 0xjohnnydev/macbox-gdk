@@ -437,6 +437,8 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// `MACBOX_AB`: frames and seconds on sides A and B since the start.
+    ab: [(u64, f64); 2],
     /// The last present, the counters then, and the time the report after
     /// it took, for the long-frame line.
     last: Option<Instant>,
@@ -515,7 +517,8 @@ impl Metal {
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         let sums = frame_sums();
-        if let Some(last) = p.last.replace(now)
+        let prev = p.last.replace(now);
+        if let Some(last) = prev
             && now - last > LONG_FRAME
             && queue::stats_timing_on()
         {
@@ -541,6 +544,11 @@ impl Metal {
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        if let (Some(side), Some(last)) = (crate::ab::label(), prev) {
+            let t = &mut p.ab[usize::from(side == "B")];
+            t.0 += 1;
+            t.1 += (now - last).as_secs_f64();
+        }
         if args.ok != 0 {
             p.size = (args.width, args.height);
         }
@@ -573,6 +581,8 @@ impl Metal {
                 refused = ?crate::pipeline::metal::refused(),
                 dropped = ?crate::list::metal::dropped(),
                 skipped = crate::pipeline::take_pending_skips(),
+                missed_slots = crate::descriptor::metal::missed_waits(),
+                ab_fps = format_args!("{:.2}/{:.2}", p.ab[0].0 as f64 / p.ab[0].1.max(1e-9), p.ab[1].0 as f64 / p.ab[1].1.max(1e-9)),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 "metal frame summary"

@@ -52,6 +52,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <errno.h>
 #include <math.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -70,7 +71,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -554,6 +555,7 @@ static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
     return nil;
 }
 
+static void sparse_report_line(void);
 static void stats_maybe_report_locked(void)
 {
     int st = stats_enabled();
@@ -604,6 +606,7 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+    sparse_report_line();
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -1964,6 +1967,7 @@ static NTSTATUS wrap(void *p)
 // texture also leaves the residency set.
 static void prune_empty_tex_heaps(void);
 struct release_args { u64 handle; };
+static int sp_is_sparse(id object, int release);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
@@ -1977,7 +1981,9 @@ static NTSTATUS release_handle(void *p)
             && ([(id<MTLTexture>)object parentTexture] != nil || [(id<MTLTexture>)object buffer] != nil);
         if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
-            if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+            if (sp_is_sparse(object, 1)) {
+                // counted by the sparse textures' own statistics
+            } else if ([object conformsToProtocol:@protocol(MTLTexture)]) {
                 atomic_fetch_sub(&res_stex_cnt, 1);
                 atomic_fetch_sub(&res_stex_bytes, sz);
             } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
@@ -2847,6 +2853,7 @@ enum {
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_SPATIAL_UPSCALE = 27,
     K_TEMPORAL_UPSCALE = 28,
+    K_SPARSE_UNMAP = 33, // texture, level, slice: give a sparse subresource's tiles back after this command buffer
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
@@ -3464,6 +3471,556 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
+// ---- Placement sparse textures (MACBOX_TEX_SPARSE=1) ----
+// A CPU-fed texture made sparse has no memory of its own: 16 KiB tiles of
+// 32 MiB placement heaps are mapped to a subresource the first time the GPU
+// writes it (an upload, a copy or a resolve into it), on an MTL4 command
+// queue, before the command buffer that writes it runs. Unmapped tiles read
+// as zero, which is what a subresource never written holds in a texture
+// that has memory, so every read (sample at any LOD, texel load, blit,
+// dimensions) returns what it would. Mapped tiles of a placement heap keep
+// stale bytes, so a subresource newly mapped is first filled with zeros by
+// a blit from a twin texture with nothing mapped. When MacBox uploads zeros
+// over a whole subresource it asks (`K_SPARSE_UNMAP`) for its tiles back:
+// they are unmapped once the command buffer of that submission is done and
+// go to the next mapping. A texture's tiles are freed when its Metal object
+// goes away (after `memory::bury`'s grave frames and its views). The mip
+// tail of a slice (one 16 KiB tile) is mapped whole and never unmapped.
+typedef uint32_t u32;
+#define SP_PAGE MTLSparsePageSize16
+#define SP_TILE 16384u
+#define SP_HEAP_TILES 2048u
+static id sp_queue;  // id<MTL4CommandQueue>, made with the first sparse texture
+static id<MTLSharedEvent> sp_event;
+static u64 sp_value;
+static int sp_state;  // 0 untried, 1 available, -1 not available
+static os_unfair_lock sp_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *sp_heaps;  // MBSpHeap, or NSNull where one was released
+static NSMutableDictionary<NSString *, id<MTLTexture>> *sp_twins;
+static _Atomic u64 sp_tex_cnt, sp_dense_bytes, sp_mapped_tiles, sp_heap_cnt, sp_maps, sp_unmaps, sp_fallbacks, sp_zero_fills,
+    sp_heaps_released;
+static char sp_key;
+static id<MTLTexture> sp_twin(id<MTLTexture> t);
+
+@interface MBSpHeap : NSObject {
+@public
+    id<MTLHeap> heap;
+    uint64_t bits[SP_HEAP_TILES / 64];
+    u32 used;
+    u64 empty_serial, empty_value;
+}
+@end
+@implementation MBSpHeap
+@end
+
+struct sp_run { u32 heap, start, count; };
+
+@interface MBSparse : NSObject {
+@public
+    u32 slices, levels, tail, per_slice, tail_tiles;
+    u32 tw[16], th[16];
+    u64 dense_bytes;
+    uint8_t *mapped;
+    struct sp_run **runs;
+    u32 *nruns;
+}
+@end
+
+static void sp_free_runs_locked(struct sp_run *r, u32 n, u64 serial, u64 value)
+{
+    for (u32 k = 0; k < n; k++) {
+        if (r[k].heap >= sp_heaps.count) continue;
+        MBSpHeap *h = sp_heaps[r[k].heap];
+        if (![h isKindOfClass:[MBSpHeap class]]) continue;
+        for (u32 i = r[k].start; i < r[k].start + r[k].count; i++) h->bits[i >> 6] &= ~(1ull << (i & 63));
+        h->used -= r[k].count;
+        if (!h->used) {
+            h->empty_serial = serial;
+            h->empty_value = value;
+        }
+        atomic_fetch_sub(&sp_mapped_tiles, r[k].count);
+    }
+}
+
+@implementation MBSparse
+// Frees every tile (sp_lock held). Its Metal texture is not used again.
+- (void)freeAllLocked
+{
+    u32 subs = slices * per_slice;
+    for (u32 s = 0; s < subs; s++) {
+        if (runs[s]) sp_free_runs_locked(runs[s], nruns[s], last_serial, sp_value);
+        free(runs[s]);
+        runs[s] = NULL;
+        nruns[s] = 0;
+        mapped[s] = 0;
+    }
+}
+- (void)dealloc
+{
+    os_unfair_lock_lock(&sp_lock);
+    [self freeAllLocked];
+    os_unfair_lock_unlock(&sp_lock);
+    free(runs);
+    free(nruns);
+    free(mapped);
+    atomic_fetch_sub(&sp_tex_cnt, 1);
+    atomic_fetch_sub(&sp_dense_bytes, dense_bytes);
+}
+@end
+
+static MBSparse *sp_info(id object, u32 *level, u32 *slice)
+{
+    if (!object || !atomic_load(&sp_tex_cnt)) return nil;
+    MBSparse *s = objc_getAssociatedObject(object, &sp_key);
+    if (s) return s;
+    if (![object conformsToProtocol:@protocol(MTLTexture)]) return nil;
+    id<MTLTexture> t = object;
+    id<MTLTexture> parent = t.parentTexture;
+    if (!parent) return nil;
+    s = objc_getAssociatedObject(parent, &sp_key);
+    if (s) {
+        *level += (u32)t.parentRelativeLevel;
+        *slice += (u32)t.parentRelativeSlice;
+    }
+    return s;
+}
+
+static int sp_available(void)
+{
+    if (sp_state) return sp_state > 0;
+    sp_state = -1;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q4 = [device newMTL4CommandQueue];
+        id<MTLSharedEvent> ev = [device newSharedEvent];
+        if (q4 && ev && [device sparseTileSizeInBytesForSparsePageSize:SP_PAGE] == SP_TILE) {
+            sp_queue = q4;
+            sp_event = ev;
+            sp_heaps = [NSMutableArray new];
+            sp_twins = [NSMutableDictionary new];
+            sp_state = 1;
+        }
+    }
+    fprintf(stderr, "macbox_metal: sparse textures %s\n", sp_state > 0 ? "available (placement heaps, 16 KiB tiles)" : "not available on this system");
+    return sp_state > 0;
+}
+
+// A sparse texture for `d` (2D or 2D array, one sample, private, neither a
+// target nor shader-written), or nil.
+static id<MTLTexture> sp_make(MTLTextureDescriptor *d)
+{
+    if (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) return nil;
+    if (d.sampleCount != 1 || d.mipmapLevelCount < 2 || d.mipmapLevelCount > 16 || d.storageMode != MTLStorageModePrivate) return nil;
+    if (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) return nil;
+    pthread_mutex_lock(&submit_lock);
+    int ok = sp_available();
+    pthread_mutex_unlock(&submit_lock);
+    if (!ok) return nil;
+    id<MTLTexture> t = nil;
+    MBSparse *s = [MBSparse new];
+    if (@available(macOS 26.0, *)) {
+        MTLTextureDescriptor *sd = [d copy];
+        sd.placementSparsePageSize = SP_PAGE;
+        t = [device newTextureWithDescriptor:sd];
+        if (!t) {
+            atomic_fetch_add(&sp_fallbacks, 1);
+            return nil;
+        }
+        s->slices = d.textureType == MTLTextureType2DArray ? (u32)d.arrayLength : 1;
+        s->levels = (u32)d.mipmapLevelCount;
+        s->tail = (u32)MIN(t.firstMipmapInTail, (NSUInteger)s->levels);
+        s->per_slice = s->tail < s->levels ? s->tail + 1 : s->levels;
+        s->tail_tiles = s->tail < s->levels ? (u32)((t.tailSizeInBytes + SP_TILE - 1) / SP_TILE) : 0;
+        if (s->tail < s->levels && !s->tail_tiles) s->tail_tiles = 1;
+        MTLSize ts = [device sparseTileSizeWithTextureType:d.textureType pixelFormat:d.pixelFormat sampleCount:1 sparsePageSize:SP_PAGE];
+        if (!ts.width || !ts.height) {
+            atomic_fetch_add(&sp_fallbacks, 1);
+            return nil;
+        }
+        for (u32 l = 0; l < s->tail && l < 16; l++) {
+            NSUInteger w = MAX(d.width >> l, 1u), h = MAX(d.height >> l, 1u);
+            s->tw[l] = (u32)((w + ts.width - 1) / ts.width);
+            s->th[l] = (u32)((h + ts.height - 1) / ts.height);
+        }
+    }
+    // The zeros a newly mapped subresource is filled with come from a twin.
+    pthread_mutex_lock(&submit_lock);
+    id<MTLTexture> twin = sp_twin(t);
+    pthread_mutex_unlock(&submit_lock);
+    if (!twin) {
+        atomic_fetch_add(&sp_fallbacks, 1);
+        return nil;
+    }
+    u32 subs = s->slices * s->per_slice;
+    s->mapped = calloc(subs, 1);
+    s->runs = calloc(subs, sizeof(struct sp_run *));
+    s->nruns = calloc(subs, sizeof(u32));
+    s->dense_bytes = (u64)[device heapTextureSizeAndAlignWithDescriptor:d].size;
+    objc_setAssociatedObject(t, &sp_key, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    atomic_fetch_add(&sp_tex_cnt, 1);
+    atomic_fetch_add(&sp_dense_bytes, s->dense_bytes);
+    return t;
+}
+
+// `n` tiles as runs, first fit across the heaps, new heaps when short.
+static int sp_alloc_locked(u32 n, struct sp_run **out, u32 *nout)
+{
+    u64 room = 0;
+    for (MBSpHeap *x in sp_heaps)
+        if ([x isKindOfClass:[MBSpHeap class]]) room += SP_HEAP_TILES - x->used;
+    while (room < n) {
+        id<MTLHeap> mh = nil;
+        if (@available(macOS 26.0, *)) {
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.type = MTLHeapTypePlacement;
+            hd.storageMode = MTLStorageModePrivate;
+            hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            hd.maxCompatiblePlacementSparsePageSize = SP_PAGE;
+            hd.size = (NSUInteger)SP_HEAP_TILES * SP_TILE;
+            mh = [device newHeapWithDescriptor:hd];
+        }
+        if (!mh) return 0;
+        MBSpHeap *h = [MBSpHeap new];
+        h->heap = mh;
+        make_resident(mh);
+        NSUInteger slot = [sp_heaps indexOfObject:[NSNull null]];
+        if (slot == NSNotFound) [sp_heaps addObject:h];
+        else sp_heaps[slot] = h;
+        atomic_fetch_add(&sp_heap_cnt, 1);
+        room += SP_HEAP_TILES;
+    }
+    u32 cap = 4, cnt = 0, need = n;
+    struct sp_run *r = malloc(cap * sizeof *r);
+    for (NSUInteger hi = 0; hi < sp_heaps.count && need; hi++) {
+        MBSpHeap *h = sp_heaps[hi];
+        if (![h isKindOfClass:[MBSpHeap class]] || h->used == SP_HEAP_TILES) continue;
+        for (u32 i = 0; i < SP_HEAP_TILES && need;) {
+            if ((i & 63) == 0 && h->bits[i >> 6] == ~0ull) {
+                i += 64;
+                continue;
+            }
+            if (h->bits[i >> 6] >> (i & 63) & 1) {
+                i++;
+                continue;
+            }
+            u32 j = i;
+            while (j < SP_HEAP_TILES && j - i < need && !(h->bits[j >> 6] >> (j & 63) & 1)) j++;
+            for (u32 k = i; k < j; k++) h->bits[k >> 6] |= 1ull << (k & 63);
+            h->used += j - i;
+            if (cnt == cap) r = realloc(r, (cap *= 2) * sizeof *r);
+            r[cnt++] = (struct sp_run){(u32)hi, i, j - i};
+            need -= j - i;
+            i = j;
+        }
+    }
+    atomic_fetch_add(&sp_mapped_tiles, n - need);
+    if (need) {  // cannot happen: `room` was counted above
+        sp_free_runs_locked(r, cnt, last_serial, sp_value);
+        free(r);
+        return 0;
+    }
+    *out = r;
+    *nout = cnt;
+    return 1;
+}
+
+// Releases heaps that have been empty since work that is now done, keeping one.
+static void sp_trim_locked(void)
+{
+    u64 done = event.signaledValue, sdone = sp_event.signaledValue;
+    int spare = 0;
+    for (NSUInteger hi = 0; hi < sp_heaps.count; hi++) {
+        MBSpHeap *h = sp_heaps[hi];
+        if (![h isKindOfClass:[MBSpHeap class]] || h->used) continue;
+        if (!spare || done < h->empty_serial || sdone < h->empty_value) {
+            spare = 1;
+            continue;
+        }
+        os_unfair_lock_lock(&residency_lock);
+        [residency removeAllocation:h->heap];
+        residency_removed++;
+        os_unfair_lock_unlock(&residency_lock);
+        sp_heaps[hi] = [NSNull null];
+        atomic_fetch_sub(&sp_heap_cnt, 1);
+        atomic_fetch_add(&sp_heaps_released, 1);
+    }
+}
+
+// A texture of `t`'s format with nothing mapped (it reads zero) to copy
+// zeros from: of `t`'s size and levels for block formats, whose copies must
+// end at a texture's edge, else 16384 square for any size.
+static id<MTLTexture> sp_twin(id<MTLTexture> t)
+{
+    MTLPixelFormat f = t.pixelFormat;
+    int block = f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB;
+    NSString *key = block ? [NSString stringWithFormat:@"%lu/%lu/%lu/%lu", (unsigned long)f, (unsigned long)t.width,
+                                                       (unsigned long)t.height, (unsigned long)t.mipmapLevelCount]
+                          : [NSString stringWithFormat:@"%lu", (unsigned long)f];
+    id<MTLTexture> z = sp_twins[key];
+    if (z) return z;
+    if (@available(macOS 26.0, *)) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+        d.textureType = MTLTextureType2D;
+        d.pixelFormat = f;
+        d.width = block ? t.width : 16384;
+        d.height = block ? t.height : 16384;
+        d.mipmapLevelCount = block ? t.mipmapLevelCount : 1;
+        d.storageMode = MTLStorageModePrivate;
+        d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        d.usage = MTLTextureUsageShaderRead;
+        d.placementSparsePageSize = SP_PAGE;
+        z = [device newTextureWithDescriptor:d];
+    }
+    if (!z) return nil;
+    make_resident(z);
+    sp_twins[key] = z;
+    return z;
+}
+
+struct sp_fill { __unsafe_unretained id<MTLTexture> t; u32 level, slice; };
+
+// Maps every subresource the stream writes that has no tiles, on the MTL4
+// queue, and fills them with zeros in a command buffer of their own that
+// waits for the mapping; returns the value `commands` must wait for (0: no
+// mapping). Collects the stream's unmap requests in `*unmaps` (submit lock held).
+static u64 sparse_prepare(const u64 *w, u64 words, NSMutableData **unmaps)
+{
+    if (sp_state <= 0 || !atomic_load(&sp_tex_cnt)) return 0;
+    struct sp_fill *fills = NULL;
+    u64 nfill = 0, capfill = 0, mapped_any = 0;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q4 = sp_queue;
+        MTL4UpdateSparseTextureMappingOperation *ops = NULL;
+        u64 nops = 0, capops = 0;
+        id<MTLTexture> op_tex = nil;
+        u32 op_heap = 0;
+#define SP_FLUSH() do { \
+            if (nops) { \
+                MBSpHeap *_h = sp_heaps[op_heap]; \
+                [q4 updateTextureMappings:op_tex heap:_h->heap operations:ops count:nops]; \
+                nops = 0; \
+            } \
+        } while (0)
+        os_unfair_lock_lock(&sp_lock);
+        sp_trim_locked();
+        // Command buffers already committed may still read subresources that
+        // are mapped here, and read zero while they are not: tiles appear
+        // (with stale bytes until the zero fill) only once those are done.
+        int waited = 0;
+        for (u64 i = 0; i < words;) {
+            u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
+            if (l == 0 || i + l > words) break;
+            const u64 *o = w + i + 1;
+            u64 th = 0;
+            u32 level = 0, slice = 0;
+            if (k == K_UPLOAD && l == 14) { th = o[4]; level = (u32)o[5]; slice = (u32)o[6]; }
+            else if (k == K_COPY_TEXTURE && l == 16) { th = o[9]; slice = (u32)o[10]; level = (u32)o[11]; }
+            else if (k == K_RESOLVE && l >= 5) { th = o[2]; level = (u32)(o[3] & 0xffff); slice = (u32)(o[3] >> 16); }
+            else if (k == K_SPARSE_UNMAP && l == 4) {
+                if (!*unmaps) *unmaps = [NSMutableData new];
+                [*unmaps appendBytes:o length:3 * sizeof(u64)];
+            }
+            i += l;
+            if (!th) continue;
+            id<MTLTexture> t = OBJ(th);
+            MBSparse *s = sp_info(t, &level, &slice);
+            if (!s || level >= s->levels || slice >= s->slices) continue;
+            if (t.parentTexture && objc_getAssociatedObject(t, &sp_key) == nil) t = t.parentTexture;
+            u32 lv = level < s->tail ? level : s->tail;
+            u32 sub = slice * s->per_slice + lv;
+            if (s->mapped[sub]) continue;
+            u32 n = lv < s->tail ? s->tw[lv] * s->th[lv] : s->tail_tiles;
+            struct sp_run *r = NULL;
+            u32 nr = 0;
+            if (!sp_alloc_locked(n, &r, &nr)) {
+                static int said;
+                if (!said++) fprintf(stderr, "macbox_metal: sparse textures: no placement heap for %u tiles; the write is dropped\n", n);
+                continue;
+            }
+            if (!waited) {
+                [q4 waitForEvent:event value:last_serial];
+                waited = 1;
+            }
+            s->mapped[sub] = 1;
+            s->runs[sub] = r;
+            s->nruns[sub] = nr;
+            atomic_fetch_add(&sp_maps, 1);
+            mapped_any = 1;
+            // Tiles go in X then Y order; a run fills whole rows where it can.
+            u32 tw = lv < s->tail ? s->tw[lv] : s->tail_tiles, at = 0;
+            for (u32 q = 0; q < nr; q++) {
+                u32 left = r[q].count, off = r[q].start;
+                if (op_tex != t || op_heap != r[q].heap) {
+                    SP_FLUSH();
+                    op_tex = t;
+                    op_heap = r[q].heap;
+                }
+                while (left) {
+                    u32 x = at % tw, y = at / tw, cw, ch;
+                    if (x == 0 && left >= tw && lv < s->tail) { cw = tw; ch = left / tw; }
+                    else { cw = MIN(left, tw - x); ch = 1; }
+                    if (nops == capops) ops = realloc(ops, (capops = capops ? capops * 2 : 64) * sizeof *ops);
+                    MTL4UpdateSparseTextureMappingOperation op = {0};
+                    op.mode = MTLSparseTextureMappingModeMap;
+                    op.textureRegion = MTLRegionMake2D(x, lv < s->tail ? y : 0, cw, ch);
+                    op.textureLevel = lv;
+                    op.textureSlice = slice;
+                    op.heapOffset = off;
+                    ops[nops++] = op;
+                    off += cw * ch;
+                    at += cw * ch;
+                    left -= cw * ch;
+                }
+            }
+            // Zeros for what this subresource held before (stale tiles otherwise):
+            // the level, or every level of the tail.
+            for (u32 zl = lv; zl < (lv < s->tail ? lv + 1 : s->levels); zl++) {
+                if (nfill == capfill) fills = realloc(fills, (capfill = capfill ? capfill * 2 : 32) * sizeof *fills);
+                fills[nfill++] = (struct sp_fill){t, zl, slice};
+            }
+        }
+        SP_FLUSH();
+#undef SP_FLUSH
+        os_unfair_lock_unlock(&sp_lock);
+        free(ops);
+        if (!mapped_any) {
+            free(fills);
+            return 0;
+        }
+        u64 value = ++sp_value;
+        [q4 signalEvent:sp_event value:value];
+        id<MTLCommandBuffer> zcb = [queue commandBufferWithUnretainedReferences];
+        NSMutableArray *keep = [NSMutableArray new];
+        for (u64 f = 0; f < nfill; f++) {
+            id<MTLTexture> z = sp_twin(fills[f].t);
+            [keep addObject:z ? (id)z : (id)[NSNull null]];
+        }
+        os_unfair_lock_lock(&residency_lock);
+        if (residency_added) {
+            [residency commit];
+            residency_added = 0;
+            residency_removed = 0;
+        }
+        os_unfair_lock_unlock(&residency_lock);
+        [zcb encodeWaitForEvent:sp_event value:value];
+        id<MTLBlitCommandEncoder> zb = [zcb blitCommandEncoder];
+        for (u64 f = 0; f < nfill; f++) {
+            id<MTLTexture> t = fills[f].t, z = keep[f];
+            if ((id)z == [NSNull null]) continue;
+            u32 lvl = fills[f].level;
+            NSUInteger lw = MAX(t.width >> lvl, 1u), lh = MAX(t.height >> lvl, 1u);
+            [zb copyFromTexture:z sourceSlice:0 sourceLevel:(z.mipmapLevelCount > 1 ? lvl : 0) sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(lw, lh, 1) toTexture:t destinationSlice:fills[f].slice destinationLevel:lvl
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        atomic_fetch_add(&sp_zero_fills, nfill);
+        [zb updateFence:fence];
+        [zb endEncoding];
+        [zcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)keep;
+            if (done.status == MTLCommandBufferStatusError && error_word) {
+                atomic_fetch_add(error_word, 1);
+                fprintf(stderr, "macbox_metal: sparse zero fill failed: %s\n", done.error.localizedDescription.UTF8String ?: "?");
+            }
+        }];
+        attach_residency(zcb);
+        [zcb commit];
+        free(fills);
+        return value;
+    }
+    return 0;
+}
+
+// After the command buffer of serial `serial` was committed: its unmap
+// requests (texture, level, slice), once it has run (submit lock held).
+static void sparse_unmap_after(u64 serial, NSData *unmaps)
+{
+    if (!unmaps.length || sp_state <= 0) return;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q4 = sp_queue;
+        const u64 *u = unmaps.bytes;
+        u64 n = unmaps.length / (3 * sizeof(u64)), did = 0;
+        os_unfair_lock_lock(&sp_lock);
+        for (u64 k = 0; k < n; k++) {
+            u32 level = (u32)u[3 * k + 1], slice = (u32)u[3 * k + 2];
+            id<MTLTexture> t = OBJ(u[3 * k]);
+            MBSparse *s = sp_info(t, &level, &slice);
+            if (!s || level >= s->levels || slice >= s->slices || level >= s->tail) continue;
+            if (t.parentTexture && objc_getAssociatedObject(t, &sp_key) == nil) t = t.parentTexture;
+            u32 sub = slice * s->per_slice + level;
+            if (!s->mapped[sub]) continue;
+            if (!did) [q4 waitForEvent:event value:serial];
+            MTL4UpdateSparseTextureMappingOperation op = {0};
+            op.mode = MTLSparseTextureMappingModeUnmap;
+            op.textureRegion = MTLRegionMake2D(0, 0, s->tw[level], s->th[level]);
+            op.textureLevel = level;
+            op.textureSlice = slice;
+            [q4 updateTextureMappings:t heap:nil operations:&op count:1];
+            did++;
+            s->mapped[sub] = 0;
+            sp_free_runs_locked(s->runs[sub], s->nruns[sub], serial, sp_value + 1);
+            free(s->runs[sub]);
+            s->runs[sub] = NULL;
+            s->nruns[sub] = 0;
+        }
+        os_unfair_lock_unlock(&sp_lock);
+        if (did) {
+            [q4 signalEvent:sp_event value:++sp_value];
+            atomic_fetch_add(&sp_unmaps, did);
+        }
+    }
+}
+
+// 18: the sparse textures' counters (`MACBOX_TEX_SPARSE`).
+struct sparse_stats_args { u64 available, textures, dense_bytes, mapped_bytes, heap_bytes, heaps, maps, unmaps, fallbacks, zero_fills, released, twins; };
+static NTSTATUS sparse_stats(void *p)
+{
+    struct sparse_stats_args *a = p;
+    a->available = sp_state > 0;
+    a->textures = atomic_load(&sp_tex_cnt);
+    a->dense_bytes = atomic_load(&sp_dense_bytes);
+    a->mapped_bytes = atomic_load(&sp_mapped_tiles) * SP_TILE;
+    a->heaps = atomic_load(&sp_heap_cnt);
+    a->heap_bytes = a->heaps * (u64)SP_HEAP_TILES * SP_TILE;
+    a->maps = atomic_load(&sp_maps);
+    a->unmaps = atomic_load(&sp_unmaps);
+    a->fallbacks = atomic_load(&sp_fallbacks);
+    a->zero_fills = atomic_load(&sp_zero_fills);
+    a->released = atomic_load(&sp_heaps_released);
+    pthread_mutex_lock(&submit_lock);
+    a->twins = sp_twins.count;
+    pthread_mutex_unlock(&submit_lock);
+    return 0;
+}
+
+static void sparse_report_line(void)
+{
+    if (sp_state <= 0) return;
+    u64 dense = atomic_load(&sp_dense_bytes), heaps = atomic_load(&sp_heap_cnt) * (u64)SP_HEAP_TILES * SP_TILE;
+    fprintf(stderr,
+            "macbox_metal: sparse textures: %llu, dense size %.2f GiB, mapped %.2f GiB, placement heaps %llu (%.2f GiB), "
+            "saved %.2f GiB; maps %llu unmaps %llu zero fills %llu heaps released %llu fallbacks %llu\n",
+            (unsigned long long)atomic_load(&sp_tex_cnt), dense / 1073741824.0,
+            atomic_load(&sp_mapped_tiles) * (double)SP_TILE / 1073741824.0, (unsigned long long)atomic_load(&sp_heap_cnt),
+            heaps / 1073741824.0, ((double)dense - (double)heaps) / 1073741824.0, (unsigned long long)atomic_load(&sp_maps),
+            (unsigned long long)atomic_load(&sp_unmaps), (unsigned long long)atomic_load(&sp_zero_fills),
+            (unsigned long long)atomic_load(&sp_heaps_released), (unsigned long long)atomic_load(&sp_fallbacks));
+}
+// ---- end sparse textures ----
+
+// Whether `object` is a sparse texture; with `release`, its tiles go back
+// now: release_handle runs after the grave frames, when nothing uses it
+// any more (the residency set may keep the object itself a while).
+static int sp_is_sparse(id object, int release)
+{
+    MBSparse *s = object ? objc_getAssociatedObject(object, &sp_key) : nil;
+    if (s && release) {
+        os_unfair_lock_lock(&sp_lock);
+        [s freeAllLocked];
+        os_unfair_lock_unlock(&sp_lock);
+    }
+    return s != nil;
+}
+
 struct submit_args { u64 stream, words, ok, serial, bad; };
 static NTSTATUS submit(void *p)
 {
@@ -3474,6 +4031,10 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        // Tiles for sparse textures this stream writes (see sparse_prepare).
+        NSMutableData *sp_unmaps = nil;
+        u64 sp_wait = sparse_prepare(w, a->words, &sp_unmaps);
+        if (sp_wait) [commands encodeWaitForEvent:sp_event value:sp_wait];
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -3627,6 +4188,7 @@ static NTSTATUS submit(void *p)
                 attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
                 commands = [queue commandBufferWithUnretainedReferences]; \
+                if (sp_wait) [commands encodeWaitForEvent:sp_event value:sp_wait]; \
                 cb_encoded = 0; \
                 sub_cb_committed = 1; \
                 st_extra_cbs++; \
@@ -5371,6 +5933,9 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_SPARSE_UNMAP:  // done after the commit (sparse_unmap_after)
+                if (len != 4) ok = 0;
+                break;
             default:
                 ok = 0;
             }
@@ -5574,6 +6139,7 @@ static NTSTATUS submit(void *p)
         }];
         attach_residency(commands);
         [commands commit];
+        sparse_unmap_after(serial, sp_unmaps);
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -5684,7 +6250,8 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
-struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+// `sparse`: in, 1 asks for a sparse texture (MACBOX_TEX_SPARSE); out, 1 if it is one.
+struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id, sparse; };
 
 static NTSTATUS make_texture(void *p)
 {
@@ -5704,14 +6271,21 @@ static NTSTATUS make_texture(void *p)
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
-        int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        int pooled = 0, sparse = 0;
+        if (a->sparse && a->storage == MTLStorageModePrivate) {
+            t = sp_make(d);
+            sparse = (t != nil);
+        }
+        if (!t && a->storage == MTLStorageModePrivate) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
         if (!t) return 0;
-        if (!pooled) {
+        a->sparse = sparse;
+        if (sparse) {
+            make_resident(t);
+        } else if (!pooled) {
             make_resident(t);
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
@@ -5966,6 +6540,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    sparse_stats,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

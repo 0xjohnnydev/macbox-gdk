@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,7 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    SparseStats = 18,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -284,6 +285,9 @@ pub(crate) struct TextureArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+    /// In, 1 asks for a sparse texture (`MACBOX_TEX_SPARSE`); out, 1
+    /// if the bridge made one (its subresources get memory when written).
+    pub(crate) sparse: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
@@ -307,6 +311,32 @@ pub(crate) struct SamplerArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+}
+
+/// The sparse textures' counters (`sparse_stats`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct SparseStatsArgs {
+    /// Whether this Mac can make them (placement sparse textures, macOS 26).
+    pub(crate) available: u64,
+    pub(crate) textures: u64,
+    /// What they would take as ordinary textures.
+    pub(crate) dense_bytes: u64,
+    /// Tiles mapped to them, and the placement heaps holding the tiles.
+    pub(crate) mapped_bytes: u64,
+    pub(crate) heap_bytes: u64,
+    pub(crate) heaps: u64,
+    /// Subresources mapped and unmapped so far, and those filled with zeros
+    /// when mapped.
+    pub(crate) maps: u64,
+    pub(crate) unmaps: u64,
+    /// Asked for but made as ordinary textures.
+    pub(crate) fallbacks: u64,
+    pub(crate) zero_fills: u64,
+    /// Placement heaps given back.
+    pub(crate) released: u64,
+    /// Textures with nothing mapped that zeros are copied from.
+    pub(crate) twins: u64,
 }
 
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits

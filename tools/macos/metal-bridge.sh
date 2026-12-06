@@ -401,6 +401,11 @@ static _Atomic u64 gstats_gpu_gap_max_ns;
 static double gstats_last_gpu_end;
 static os_unfair_lock gstats_gap_lock = OS_UNFAIR_LOCK_INIT;
 
+// Residency churn for the stats line: allocations added to and removed from
+// the residency set since the last report, by kind (wrap, other buffer,
+// texture, heap); each add is memory the kernel wires before the GPU uses it.
+static _Atomic u64 churn_n[2][4], churn_b[2][4];
+
 // Host time of the last commit of title work, under `submit_lock`.
 static double last_commit_at;
 
@@ -611,6 +616,20 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
             atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+    {
+        u64 n[2][4], b[2][4];
+        for (int r = 0; r < 2; r++)
+            for (int k = 0; k < 4; k++) {
+                n[r][k] = atomic_exchange(&churn_n[r][k], 0);
+                b[r][k] = atomic_exchange(&churn_b[r][k], 0);
+            }
+        const double m = 1.0 / 1048576.0;
+        fprintf(stderr,
+                "macbox_metal: residency churn (%.1fs): added wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM; "
+                "removed wrap=%llu/%.0fM buf=%llu/%.0fM tex=%llu/%.0fM heap=%llu/%.0fM\n",
+                dt_ns * 1e-9, n[0][0], b[0][0] * m, n[0][1], b[0][1] * m, n[0][2], b[0][2] * m, n[0][3], b[0][3] * m,
+                n[1][0], b[1][0] * m, n[1][1], b[1][1] * m, n[1][2], b[1][2] * m, n[1][3], b[1][3] * m);
+    }
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -761,8 +780,20 @@ static void say_memory(const char *when)
             host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
 }
 
+static void note_churn(id<MTLAllocation> allocation, int removed)
+{
+    if (!allocation || !stats_enabled()) return;
+    int kind;
+    if ([allocation conformsToProtocol:@protocol(MTLHeap)]) kind = 3;
+    else if ([allocation conformsToProtocol:@protocol(MTLTexture)]) kind = 2;
+    else kind = [(id<MTLBuffer>)allocation label] == WRAP_LABEL ? 0 : 1;
+    atomic_fetch_add(&churn_n[removed][kind], 1);
+    atomic_fetch_add(&churn_b[removed][kind], (u64)allocation.allocatedSize);
+}
+
 static void make_resident(id<MTLAllocation> allocation)
 {
+    note_churn(allocation, 0);
     os_unfair_lock_lock(&residency_lock);
     [residency addAllocation:allocation];
     residency_added = 1;
@@ -1380,6 +1411,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
     }
     if (*slot) {
         if (cb_retain) [cb_retain addObject:*slot];
+        note_churn(*slot, 1);
         os_unfair_lock_lock(&residency_lock);
         [residency removeAllocation:*slot];
         residency_removed++;
@@ -1996,6 +2028,7 @@ static NTSTATUS release_handle(void *p)
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
                 }
             }
+            note_churn(object, 1);
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:object];
             residency_removed++;
@@ -3212,6 +3245,7 @@ static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage
     if (mfx_out && mfx_out_w == w && mfx_out_h == h && (mfx_out_usage & need) == need) return mfx_out;
     if (mfx_out) {
         [cb_retain addObject:mfx_out];
+        note_churn(mfx_out, 1);
         os_unfair_lock_lock(&residency_lock);
         [residency removeAllocation:mfx_out];
         residency_removed++;
@@ -5622,6 +5656,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
             u64 sz = (u64)eh.allocatedSize;
             atomic_fetch_sub(cnt_p, 1);
             atomic_fetch_sub(bytes_p, sz);
+            note_churn(eh, 1);
             os_unfair_lock_lock(&residency_lock);
             [residency removeAllocation:eh];
             residency_removed++;

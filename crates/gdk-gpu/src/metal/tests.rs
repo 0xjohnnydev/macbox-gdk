@@ -449,6 +449,71 @@ fn a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups() {
     draw_triangle("a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups", true, Some([1, 0, 0]));
 }
 
+/// Mesh records of 65,535 x groups and no y or z groups each cost their
+/// groups times 128 of the budget (2^27): sixteen fit, and the seventeenth
+/// takes what is left of it and runs none. Each group adds the triangle
+/// once to a 1x1 float target, so the pixel is the groups that ran:
+/// 16 x 65,535, where a record charged nothing would give 17 x 65,535.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let first = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA32_FLOAT: u64 = 125;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    // One, one, add: each group adds the colour.
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Mesh(&first), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    assert_eq!(pipeline.threads, [1, 1, 1]);
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 1, height: 1, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const RECORDS: u32 = 17;
+    for i in 0..RECORDS as usize {
+        memory.words()[i * 3..i * 3 + 3].copy_from_slice(&[65_535, 0, 0]);
+    }
+    let colour = [1.0f32; 4];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+    s.pass(&[(attachment, [0.0; 4])], None, None, (1, 1), 1, 1);
+    s.render_pipeline(pipeline.handle, 0);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.viewports(&[[0.0, 0.0, 1.0, 1.0, 0.0, 1.0]]);
+    s.scissors(&[[0, 0, 1, 1]]);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, RECORDS, None, 1 << 20);
+    s.end_pass();
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let mut pixel_bytes = [0u8; 16];
+    m.texture_region(target.handle, false, (1, 1), pixel_bytes.as_mut_ptr(), 16);
+    let ran = f32::from_le_bytes(pixel_bytes[..4].try_into().unwrap());
+    assert_eq!(ran, (16 * 65_535) as f32, "the groups that ran");
+    for h in [target.handle, pipeline.handle, w.handle] {
+        m.release(h);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 const DRAW_DUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-dual.dxil"));
 

@@ -433,6 +433,68 @@ fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true);
 }
 
+/// Indirect mesh records, 16 bytes apart, drawing draw-test.hlsl's mesh
+/// triangle blended additively: (1, 0, 0) runs as (1, 1, 1), (1, 1, 1) as
+/// it is, and (0, 5, 5) runs empty, so the target takes the colour twice.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_mesh_records_with_groups_in_x_run_one_dimensional() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_mesh_records_with_groups_in_x_run_one_dimensional";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let first = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Mesh(&first), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let words = memory.words();
+    for (i, r) in [[1u32, 0, 0], [1, 1, 1], [0, 5, 5]].iter().enumerate() {
+        words[i * 4..i * 4 + 3].copy_from_slice(r);
+    }
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    let colour = [0.125f32, 0.25, 0.0625, 0.25];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+    s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+    s.render_pipeline(pipeline.handle, 0);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+    s.scissors(&[[0, 0, 64, 64]]);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 16, 3, None, 1 << 20);
+    s.end_pass();
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let mut pixels = vec![0u8; 64 * 64 * 4];
+    m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+    let want = [64u8, 128, 32, 128];
+    let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+    assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+    for h in [target.handle, w.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 const DRAW_DUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-dual.dxil"));
 

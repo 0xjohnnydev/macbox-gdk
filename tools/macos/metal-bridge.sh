@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -856,15 +856,13 @@ static int mfx_fg_enabled;
 // displays). winemac leaves the Metal layer at its default scale of 1, so on
 // a 2x display the drawable had half the window's pixels in each direction
 // and the system scaled the presented picture up again. On the main thread.
-// MACBOX_METAL_RETINA=0 keeps the layer's own scale.
+// The caller decides whether the layer keeps its own scale instead
+// (`layer_args.keep_scale`: MACBOX_METAL_RETINA, and by default on a working
+// set under 24 GiB).
+static int keep_layer_scale;
 static CGFloat window_scale(void)
 {
-    static int keep = -1;
-    if (keep < 0) {
-        const char *v = getenv("MACBOX_METAL_RETINA");
-        keep = v && !strcmp(v, "0");
-    }
-    if (keep) return layer.contentsScale;
+    if (keep_layer_scale) return layer.contentsScale;
     NSView *view = (__bridge NSView *)metal_view;
     NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
     CGFloat scale = window ? window.backingScaleFactor : NSScreen.mainScreen.backingScaleFactor;
@@ -892,10 +890,11 @@ static CGSize fit_layer(void)
 }
 
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
-struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
+struct layer_args { u64 hwnd, ok, width, height, keep_scale; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
     struct layer_args *a = p;
+    keep_layer_scale = a->keep_scale != 0;
     @autoreleasepool {
         if (!device) {
             SAY(a->err, "no device yet");

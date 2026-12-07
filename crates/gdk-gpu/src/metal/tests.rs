@@ -2103,3 +2103,20 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
         m.release(handle);
     }
 }
+
+/// `MACBOX_METAL_RETINA`: `0` keeps the layer's scale and `1` takes the
+/// window's whatever the working set; unset, a working set under 24 GiB
+/// keeps it and an unknown one (0) takes the window's.
+#[test]
+fn the_layer_keeps_its_scale_under_24_gib_unless_retina_is_asked_for() {
+    let gib = |n: u64| n << 30;
+    assert!(super::keep_layer_scale(None, gib(17)));
+    assert!(super::keep_layer_scale(None, gib(24) - 1));
+    assert!(!super::keep_layer_scale(None, gib(24)));
+    assert!(!super::keep_layer_scale(None, gib(96)));
+    assert!(!super::keep_layer_scale(None, 0), "unknown working set");
+    assert!(super::keep_layer_scale(Some("0"), gib(96)));
+    assert!(!super::keep_layer_scale(Some("1"), gib(17)));
+    assert!(!super::keep_layer_scale(Some(" 1 "), gib(17)));
+    assert!(super::keep_layer_scale(Some("yes"), gib(17)), "anything else is unset");
+}

@@ -78,6 +78,23 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
+/// Below this working set the layer keeps its own scale by default.
+const RETINA_MIN_WORKING_SET: u64 = 24 << 30;
+
+/// Whether the Metal layer keeps its own scale (1) instead of the window's
+/// backing scale (2 on Retina displays): `MACBOX_METAL_RETINA` is `setting`,
+/// `working_set` the device's `recommendedMaxWorkingSetSize` (0: unknown).
+/// `0` keeps it and `1` takes the window's. Unset (or anything else), a
+/// working set under 24 GiB keeps it: a drawable of the window's pixels
+/// costs device memory those Macs do not have to spare (#44).
+pub(crate) fn keep_layer_scale(setting: Option<&str>, working_set: u64) -> bool {
+    match setting.map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => working_set != 0 && working_set < RETINA_MIN_WORKING_SET,
+    }
+}
+
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
     // The pipeline cache folder, from this process's environment (Wine's
@@ -617,7 +634,22 @@ impl Metal {
                 }
             },
         };
-        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
+        let setting = std::env::var("MACBOX_METAL_RETINA").ok();
+        let keep = keep_layer_scale(setting.as_deref(), working_set());
+        if setting.is_none() && keep {
+            tracing::info!(
+                working_set_gib = working_set() as f64 / f64::from(1u32 << 30),
+                "metal: the layer keeps its own scale on a working set under 24 GiB (MACBOX_METAL_RETINA=1 takes the window's)"
+            );
+        }
+        let mut args = LayerArgs {
+            hwnd: hwnd.0 as usize as u64,
+            ok: 0,
+            width: 0,
+            height: 0,
+            keep_scale: u64::from(keep),
+            err: [0; 128],
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };
         if args.ok == 0 {

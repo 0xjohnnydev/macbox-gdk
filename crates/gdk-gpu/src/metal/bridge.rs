@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +119,9 @@ pub(crate) struct LayerArgs {
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
+    /// In: 1 keeps the layer's own scale, 0 takes the window's
+    /// (`metal::keep_layer_scale`).
+    pub(crate) keep_scale: u64,
     pub(crate) err: [u8; 128],
 }
 

@@ -361,6 +361,9 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// True when a barrier that may synchronize indirect argument buffers
+    /// (without `BARRIER_NO_INDIRECT_BIT`) was emitted inside the open pass.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -549,6 +552,22 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Records a barrier that may synchronize indirect argument buffers.
+    fn emit_indirect_barrier(&mut self) {
+        self.pass_saw_ind_barrier = self.pass.is_some();
+        self.current.stream.barrier();
+    }
+
+    /// Closes an open render pass before an indirect draw if a barrier that
+    /// blocks `K_PASS` indirect-clamp hoisting ran inside the pass, so the
+    /// reopened pass clamps the indirect arguments after the barrier.
+    fn prepare_render_indirect(&mut self) {
+        if self.pass_saw_ind_barrier {
+            self.end_pass();
+        }
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
@@ -2318,7 +2337,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if !global_barrier && all_textures {
                 r.current.stream.barrier_no_indirect();
             } else {
-                r.current.stream.barrier();
+                r.emit_indirect_barrier();
             }
         }
         for (t, to_depth) in syncs {
@@ -2618,6 +2637,10 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             return true;
         }
+        // Close and reopen the render pass if a barrier that blocks `K_PASS`
+        // indirect-clamp hoisting ran inside the open pass; otherwise the
+        // bridge's hoist scan stops at the barrier and drops the draw.
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)
@@ -3826,5 +3849,31 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn indirect_draw_splits_pass_after_in_pass_indirect_barrier() {
+        let key = PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) };
+        let mut r = Recording::default();
+
+        // Texture-only barriers (`BARRIER_NO_INDIRECT_BIT`) do not block `K_PASS`
+        // indirect-clamp hoisting, so the render pass stays open.
+        r.pass = Some(key);
+        r.current.stream.barrier_no_indirect();
+        assert!(!r.pass_saw_ind_barrier);
+        r.prepare_render_indirect();
+        assert!(r.pass.is_some(), "texture-only barrier must not split the pass");
+
+        // A barrier without `BARRIER_NO_INDIRECT_BIT` (e.g. a UAV or buffer
+        // barrier) stops `K_PASS` clamp hoisting, so `prepare_render_indirect`
+        // must end the open pass so the indirect draw reopens a fresh pass.
+        r.emit_indirect_barrier();
+        assert!(r.pass_saw_ind_barrier);
+        let words_before = r.current.stream.words().len();
+        r.prepare_render_indirect();
+        assert!(r.pass.is_none(), "in-pass barrier before indirect draw must close the pass");
+        assert!(!r.pass_saw_ind_barrier);
+        assert_eq!(r.current.stream.words().len(), words_before + 1, "emits K_END_PASS");
+        assert_eq!(r.current.stream.words()[words_before] & 0xffff, 6, "K_END_PASS");
     }
 }

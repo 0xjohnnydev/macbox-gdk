@@ -52,6 +52,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <errno.h>
 #include <math.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -2567,6 +2568,47 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+// A guest can reuse an RGB10A2 pipeline with an RG11B10 or RGBA8 RTV.
+// Metal encodes fragment outputs according to the pipeline's attachment format.
+static char rgb10_descriptor_key, rg11_pipeline_key, rgba8_pipeline_key;
+static id<MTLRenderPipelineState> pipeline_for_color_target(id<MTLRenderPipelineState> original, MTLPixelFormat format)
+{
+    id descriptor = objc_getAssociatedObject(original, &rgb10_descriptor_key);
+    if (!descriptor) return original;
+    const void *key = format == MTLPixelFormatRG11B10Float ? &rg11_pipeline_key : &rgba8_pipeline_key;
+    id cached = objc_getAssociatedObject(original, key);
+    if (cached) return cached;
+    @synchronized (original) {
+        cached = objc_getAssociatedObject(original, key);
+        if (!cached) {
+            NSError *error = nil;
+            id<MTLRenderPipelineState> variant;
+            if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class]) {
+                MTLRenderPipelineDescriptor *d = [descriptor copy];
+                d.colorAttachments[0].pixelFormat = format;
+                d.binaryArchives = nil;
+                variant = compile_with_retry("render color-format variant", &error, ^id(NSError **e) {
+                    return [device newRenderPipelineStateWithDescriptor:d error:e];
+                });
+            } else {
+                MTLMeshRenderPipelineDescriptor *d = [descriptor copy];
+                d.colorAttachments[0].pixelFormat = format;
+                d.binaryArchives = nil;
+                variant = compile_with_retry("mesh color-format variant", &error, ^id(NSError **e) {
+                    return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                });
+            }
+            if (!variant) {
+                fprintf(stderr, "macbox_metal: color pipeline variant (format %lu): %s\n", (unsigned long)format, error.localizedDescription.UTF8String ?: "unavailable");
+                return nil;
+            }
+            cached = variant;
+            objc_setAssociatedObject(original, key, cached, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return cached;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -2595,6 +2637,7 @@ static NTSTATUS make_graphics(void *p)
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
             NSError *error = nil;
+            id descriptor = nil;
             id<MTLRenderPipelineState> pipeline = nil;
             void (^targets)(MTLRenderPipelineColorAttachmentDescriptorArray *) = ^(MTLRenderPipelineColorAttachmentDescriptorArray *colors) {
                 for (int i = 0; i < 8; i++) {
@@ -2614,6 +2657,7 @@ static NTSTATUS make_graphics(void *p)
             };
             if (a->kind == 1) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                descriptor = d;
                 d.vertexFunction = first;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
@@ -2676,6 +2720,7 @@ static NTSTATUS make_graphics(void *p)
             } else if (a->kind == 2) {
                 three(json, "num_threads", a->threads);
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                descriptor = d;
                 d.meshFunction = first;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
@@ -2715,6 +2760,7 @@ static NTSTATUS make_graphics(void *p)
                     return 0;
                 }
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                descriptor = d;
                 d.objectFunction = first;
                 d.meshFunction = geometry;
                 d.fragmentFunction = fragment;
@@ -2762,6 +2808,12 @@ static NTSTATUS make_graphics(void *p)
             if (!pipeline) {
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
                 return 0;
+            }
+            if (fragment && a->colors[0] == MTLPixelFormatRGB10A2Unorm && a->samples <= 1 &&
+                !a->depth && !a->stencil) {
+                BOOL single = YES;
+                for (int i = 1; i < 8; ++i) if (a->colors[i]) single = NO;
+                if (single) objc_setAssociatedObject(pipeline, &rgb10_descriptor_key, descriptor, OBJC_ASSOCIATION_RETAIN);
             }
             a->handle = hand_out(pipeline);
             a->ok = 1;
@@ -3480,6 +3532,7 @@ static NTSTATUS submit(void *p)
         id<MTLRenderCommandEncoder> render = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
+        MTLPixelFormat packed_color_target = MTLPixelFormatInvalid;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         u64 cur_vp_n = 0, cur_vp[48] = {0}, cur_sc_n = 0, cur_sc[32] = {0};
@@ -4182,6 +4235,7 @@ static NTSTATUS submit(void *p)
                 }
                 END_COMPUTE
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                packed_color_target = MTLPixelFormatInvalid;
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
                 for (int i = 0; i < 8; i++) {
@@ -4190,6 +4244,12 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = pass.colorAttachments[i];
                     __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
                     d.texture = ct;
+                    if (i == 0 && !o[40] && !o[44] && ct.sampleCount == 1 &&
+                        (ct.pixelFormat == MTLPixelFormatRG11B10Float || ct.pixelFormat == MTLPixelFormatRGBA8Unorm)) {
+                        packed_color_target = ct.pixelFormat;
+                    } else {
+                        packed_color_target = MTLPixelFormatInvalid;
+                    }
                     d.level = c[1] & 0xffff;
                     // A 3D texture's slices are its depth planes.
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
@@ -4268,7 +4328,15 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
+                if (cur_rpipe != o[0]) {
+                    id<MTLRenderPipelineState> pipeline = OBJ(o[0]);
+                    if (packed_color_target != MTLPixelFormatInvalid) {
+                        pipeline = pipeline_for_color_target(pipeline, packed_color_target);
+                        if (!pipeline) { ok = 0; break; }
+                    }
+                    [render setRenderPipelineState:pipeline];
+                    cur_rpipe = o[0];
+                }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:

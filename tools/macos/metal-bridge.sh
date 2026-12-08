@@ -2120,15 +2120,35 @@ static uint64_t ir_compat_flags(void)
     return flags;
 }
 
+// Programs whose bounds checks stay whatever the level drops (a caller asks for
+// it with bit 32 of a compute pipeline's kind), by a hash of their DXIL.
+static u64 dxil_hash(u64 dxil, u64 len)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)dxil;
+    u64 h = 14695981039346656037ull;
+    for (u64 i = 0; i < len && i < 4096; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h ^ (len * 1099511628211ull);
+}
+static u64 checked[256];
+static _Atomic int n_checked;
+static uint64_t ir_checked(u64 dxil, u64 len)
+{
+    int n = atomic_load(&n_checked);
+    if (!n) return 0;
+    u64 h = dxil_hash(dxil, len);
+    for (int i = 0; i < n; i++) if (checked[i] == h) return 1;
+    return 0;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler)
+static void configure(IRCompiler *compiler, uint64_t extra)
 {
     int family = gpu_family;
     int fast = fast_ir_mode();
     int yield = (fast == 0) && (family == 1009 || family == 1010);
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_compat_flags() | extra;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -2179,7 +2199,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {
@@ -2257,7 +2277,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler);
+        configure(compiler, ir_checked(dxil, len));
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -2488,6 +2508,17 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
+    if (a->kind >> 32) {
+        static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&lock);
+        int n = atomic_load(&n_checked);
+        if (n < 256 && !ir_checked(a->dxil, a->len)) {
+            checked[n] = dxil_hash(a->dxil, a->len);
+            atomic_store(&n_checked, n + 1);
+        }
+        os_unfair_lock_unlock(&lock);
+        a->kind &= 0xffffffff;
+    }
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;

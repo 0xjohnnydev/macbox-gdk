@@ -224,6 +224,11 @@ impl Stream {
     /// Header flag on `Kind::Barrier`: texture-only barrier that cannot
     /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
+    /// Header flag on `Kind::Barrier`: skip flushing/waiting buffer scope (`K_BARRIER_NO_BUF`).
+    pub(crate) const BARRIER_NO_BUFFERS_BIT: u64 = 1u64 << 33;
+    /// Header flag on `Kind::Barrier`: skip flushing/waiting texture scope (`K_BARRIER_NO_TEX`).
+    pub(crate) const BARRIER_NO_TEXTURES_BIT: u64 = 1u64 << 34;
+    #[cfg(test)]
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
@@ -283,8 +288,10 @@ impl Stream {
         if !self.last_barrier {
             self.push(Kind::Barrier, &[]);
         } else if let Some(last) = self.words.last_mut() {
-            // Upgrade a preceding texture-only barrier to a full barrier.
-            *last &= !Self::BARRIER_NO_INDIRECT_BIT;
+            // Upgrade a preceding scoped/texture-only barrier to a full barrier.
+            *last &= !(Self::BARRIER_NO_INDIRECT_BIT
+                | Self::BARRIER_NO_BUFFERS_BIT
+                | Self::BARRIER_NO_TEXTURES_BIT);
         }
     }
 
@@ -292,11 +299,29 @@ impl Stream {
     /// at its stream position, while signalling to the Metal encoder that
     /// indirect argument buffers are unaffected so clamp batches may span it.
     pub(crate) fn barrier_no_indirect(&mut self) {
+        self.barrier_scoped(true, true, false);
+    }
+
+    /// Scoped memory barrier: encodes skip bits for unused buffer/texture scopes
+    /// and indirect-argument ordering, merging consecutive barriers by taking the
+    /// union of required scopes.
+    pub(crate) fn barrier_scoped(&mut self, buffers: bool, textures: bool, orders_indirect: bool) {
+        if !buffers && !textures {
+            return;
+        }
+        let skip_bits = (if orders_indirect { 0 } else { Self::BARRIER_NO_INDIRECT_BIT })
+            | (if buffers { 0 } else { Self::BARRIER_NO_BUFFERS_BIT })
+            | (if textures { 0 } else { Self::BARRIER_NO_TEXTURES_BIT });
         if !self.last_barrier {
             self.last_barrier = true;
             self.last_op = self.words.len() + 1;
-            self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
+            self.words.push(Self::BARRIER_WORD | skip_bits);
             self.commands += 1;
+        } else if let Some(last) = self.words.last_mut() {
+            let clear_mask = (if orders_indirect { Self::BARRIER_NO_INDIRECT_BIT } else { 0 })
+                | (if buffers { Self::BARRIER_NO_BUFFERS_BIT } else { 0 })
+                | (if textures { Self::BARRIER_NO_TEXTURES_BIT } else { 0 });
+            *last &= !clear_mask;
         }
     }
 
@@ -983,5 +1008,19 @@ mod tests {
         s.fill(7, 0, 16, 0);
         s.barrier_no_indirect();
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+        // Scoped barriers merge consecutive buffer/texture scopes and indirect flags in place.
+        s.fill(7, 0, 16, 0);
+        let len_before = s.words().len();
+        s.barrier_scoped(false, false, false);
+        assert_eq!(s.words().len(), len_before);
+        s.barrier_scoped(false, true, false);
+        assert_eq!(
+            s.words().last().copied(),
+            Some(Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT | Stream::BARRIER_NO_BUFFERS_BIT)
+        );
+        s.barrier_scoped(true, false, false);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+        s.barrier_scoped(false, true, true);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
     }
 }

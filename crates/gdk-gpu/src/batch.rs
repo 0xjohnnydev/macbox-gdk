@@ -115,6 +115,245 @@ impl Table {
     }
 }
 
+/// `D3D12_BARRIER_GROUP` parsing, elision, and Metal scope planning for
+/// `list::metal::barrier_groups` (plain `std` so tests run everywhere).
+pub(crate) mod barrier_groups {
+    pub(crate) const GROUP_GLOBAL: u32 = 0;
+    pub(crate) const GROUP_TEXTURE: u32 = 1;
+    pub(crate) const GROUP_BUFFER: u32 = 2;
+
+    pub(crate) const MOST_GROUPS: u32 = 256;
+    pub(crate) const MOST_RECORDS: u32 = 1024;
+
+    pub(crate) const SYNC_NONE: u32 = 0;
+    pub(crate) const SYNC_ALL: u32 = 0x1;
+    pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+    pub(crate) const SYNC_SPLIT: u32 = 0x8000_0000;
+
+    pub(crate) const ACCESS_COMMON: u32 = 0;
+    pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+    pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+    pub(crate) const ACCESS_READ_ONLY: u32 =
+        0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
+
+    pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
+    pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Group {
+        pub(crate) kind: u32,
+        pub(crate) count: u32,
+        pub(crate) records: *const u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GlobalRecord {
+        pub(crate) sync: [u32; 2],
+        pub(crate) access: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct BufferRecord {
+        pub(crate) sync: [u32; 2],
+        pub(crate) access: [u32; 2],
+        pub(crate) resource: usize,
+        pub(crate) offset: u64,
+        pub(crate) size: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct TextureRecord {
+        pub(crate) sync: [u32; 2],
+        pub(crate) access: [u32; 2],
+        pub(crate) layout: [u32; 2],
+        pub(crate) resource: usize,
+        pub(crate) sub: [u32; 6],
+        pub(crate) flags: u32,
+        pub(crate) _pad: u32,
+    }
+
+    const _: () = assert!(size_of::<Group>() == 16);
+    const _: () = assert!(size_of::<GlobalRecord>() == 16);
+    const _: () = assert!(size_of::<BufferRecord>() == 40);
+    const _: () = assert!(size_of::<TextureRecord>() == 64);
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct BarrierPlan {
+        pub(crate) need_barrier: bool,
+        pub(crate) global_barrier: bool,
+        pub(crate) any_buffer: bool,
+        pub(crate) any_texture: bool,
+        pub(crate) orders_indirect: bool,
+    }
+
+    #[inline]
+    pub(crate) fn pure_read(access: u32) -> bool {
+        access != 0 && (access & !ACCESS_READ_ONLY) == 0
+    }
+
+    #[inline]
+    pub(crate) fn is_read_only_layout(layout: u32) -> bool {
+        matches!(layout, 1 | 5 | 6 | 7 | 9 | 11 | 19 | 21 | 22)
+    }
+
+    #[inline]
+    pub(crate) fn tex_read(layout: u32, access: u32) -> bool {
+        layout != LAYOUT_UNDEFINED
+            && (pure_read(access) || (access == ACCESS_COMMON && is_read_only_layout(layout)))
+    }
+
+    #[inline]
+    pub(crate) fn orders_indirect(sync_after: u32, access_after: u32) -> bool {
+        (sync_after & (SYNC_ALL | SYNC_EXECUTE_INDIRECT) != 0)
+            && (access_after == ACCESS_COMMON || (access_after & ACCESS_INDIRECT_ARGUMENT) != 0)
+    }
+
+    #[inline]
+    fn elide_common(sync: [u32; 2], access: [u32; 2]) -> bool {
+        sync[0] == SYNC_NONE
+            || sync[1] == SYNC_NONE
+            || sync[1] == SYNC_SPLIT
+            || access[0] == ACCESS_NO_ACCESS
+            || access[1] == ACCESS_NO_ACCESS
+    }
+
+    pub(crate) fn analyze<T>(
+        count: u32,
+        groups: *const u8,
+        touched: &mut Vec<usize>,
+        mut depth_twin_tex: impl FnMut(usize) -> Option<T>,
+        syncs: &mut Vec<(T, bool)>,
+    ) -> BarrierPlan {
+        touched.clear();
+        syncs.clear();
+        let mut plan = BarrierPlan::default();
+        if count == 0 {
+            return plan;
+        }
+        if groups.is_null() || count > MOST_GROUPS {
+            plan.need_barrier = true;
+            plan.global_barrier = true;
+            plan.any_buffer = true;
+            plan.any_texture = true;
+            plan.orders_indirect = true;
+            return plan;
+        }
+        // SAFETY: the caller passes `count` `D3D12_BARRIER_GROUP` entries.
+        let slice = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        for g in slice {
+            if g.count == 0 {
+                continue;
+            }
+            if g.records.is_null() || g.count > MOST_RECORDS {
+                plan.need_barrier = true;
+                plan.global_barrier = true;
+                plan.any_buffer = true;
+                plan.any_texture = true;
+                plan.orders_indirect = true;
+                break;
+            }
+            match g.kind {
+                GROUP_GLOBAL => {
+                    // SAFETY: `g.records` holds `g.count` `GlobalRecord` entries.
+                    let recs = unsafe {
+                        std::slice::from_raw_parts(g.records.cast::<GlobalRecord>(), g.count as usize)
+                    };
+                    for r in recs {
+                        if elide_common(r.sync, r.access)
+                            || (pure_read(r.access[0]) && pure_read(r.access[1]))
+                        {
+                            continue;
+                        }
+                        plan.need_barrier = true;
+                        plan.global_barrier = true;
+                        plan.any_buffer = true;
+                        plan.any_texture = true;
+                        plan.orders_indirect |= orders_indirect(r.sync[1], r.access[1]);
+                    }
+                }
+                GROUP_BUFFER => {
+                    // SAFETY: `g.records` holds `g.count` `BufferRecord` entries.
+                    let recs = unsafe {
+                        std::slice::from_raw_parts(g.records.cast::<BufferRecord>(), g.count as usize)
+                    };
+                    for r in recs {
+                        if elide_common(r.sync, r.access)
+                            || (pure_read(r.access[0]) && pure_read(r.access[1]))
+                        {
+                            continue;
+                        }
+                        plan.need_barrier = true;
+                        plan.any_buffer = true;
+                        // Typed buffer views on Metal are `id<MTLTexture>`, so buffer barriers also flush textures.
+                        plan.any_texture = true;
+                        plan.orders_indirect |= orders_indirect(r.sync[1], r.access[1]);
+                        if r.resource == 0 {
+                            plan.global_barrier = true;
+                        }
+                    }
+                }
+                GROUP_TEXTURE => {
+                    // SAFETY: `g.records` holds `g.count` `TextureRecord` entries.
+                    let recs = unsafe {
+                        std::slice::from_raw_parts(g.records.cast::<TextureRecord>(), g.count as usize)
+                    };
+                    for r in recs {
+                        if r.resource != 0
+                            && let Some(t) = depth_twin_tex(r.resource)
+                        {
+                            let [from, to] = r.layout;
+                            if to == LAYOUT_UNORDERED_ACCESS
+                                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                            {
+                                syncs.push((t, false));
+                                plan.need_barrier = true;
+                                plan.global_barrier = true;
+                                plan.any_buffer = true;
+                                plan.any_texture = true;
+                                plan.orders_indirect |= orders_indirect(r.sync[1], r.access[1]);
+                            } else if from == LAYOUT_UNORDERED_ACCESS
+                                && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                            {
+                                syncs.push((t, true));
+                                plan.need_barrier = true;
+                                plan.global_barrier = true;
+                                plan.any_buffer = true;
+                                plan.any_texture = true;
+                                plan.orders_indirect |= orders_indirect(r.sync[1], r.access[1]);
+                            }
+                        }
+                        if elide_common(r.sync, r.access)
+                            || (tex_read(r.layout[0], r.access[0])
+                                && tex_read(r.layout[1], r.access[1]))
+                        {
+                            continue;
+                        }
+                        plan.need_barrier = true;
+                        plan.any_texture = true;
+                        if r.resource == 0 {
+                            plan.global_barrier = true;
+                        } else {
+                            touched.push(r.resource);
+                        }
+                    }
+                }
+                _ => {
+                    plan.need_barrier = true;
+                    plan.global_barrier = true;
+                    plan.any_buffer = true;
+                    plan.any_texture = true;
+                    plan.orders_indirect = true;
+                }
+            }
+        }
+        plan
+    }
+}
+
 /// A model of the clamp's programs, word for word what
 /// `indirect::WORDS_SOURCE` and `indirect::BATCH_SOURCE` do to memory, for
 /// tests: buffers are words, offsets are in bytes as the programs take them.
@@ -599,5 +838,176 @@ pub(crate) mod tests {
                 assert_eq!(dest, want, "and writes nothing");
             }
         }
+    }
+
+    #[test]
+    fn barrier_groups_elides_sync_none_split_no_access_and_read_only() {
+        use super::barrier_groups::*;
+        let tex_rec = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2], resource: usize| TextureRecord {
+            sync,
+            access,
+            layout,
+            resource,
+            sub: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        };
+        let buf_rec = |sync: [u32; 2], access: [u32; 2], resource: usize| BufferRecord {
+            sync,
+            access,
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let glob_rec = |sync: [u32; 2], access: [u32; 2]| GlobalRecord { sync, access };
+
+        let mut touched = Vec::new();
+        let mut syncs: Vec<(usize, bool)> = Vec::new();
+        let no_twin = |_: usize| None;
+
+        // count == 0 is a no-op even with null pointer.
+        let p = analyze(0, std::ptr::null(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(p, BarrierPlan::default());
+
+        // Dropped texture transitions: SYNC_NONE, SYNC_SPLIT, ACCESS_NO_ACCESS, read->read.
+        let tex_recs = [
+            tex_rec([SYNC_NONE, SYNC_ALL], [ACCESS_COMMON, 0x8], [LAYOUT_UNDEFINED, 2], 0x100),
+            tex_rec([SYNC_ALL, SYNC_NONE], [0x8, ACCESS_COMMON], [2, 6], 0x100),
+            tex_rec([SYNC_ALL, SYNC_SPLIT], [0x8, 0x80], [2, 6], 0x100),
+            tex_rec([SYNC_ALL, SYNC_ALL], [ACCESS_NO_ACCESS, 0x80], [LAYOUT_UNDEFINED, 6], 0x100),
+            tex_rec([SYNC_ALL, SYNC_ALL], [0x8, ACCESS_NO_ACCESS], [2, LAYOUT_UNDEFINED], 0x100),
+            tex_rec([0x10, 0x80], [0x80, 0x80], [6, 1], 0x100),
+            tex_rec([0x10, 0x200], [ACCESS_COMMON, ACCESS_COMMON], [6, 7], 0x100),
+        ];
+        let buf_recs = [
+            buf_rec([SYNC_NONE, SYNC_ALL], [0x10, 0x80], 0x200),
+            buf_rec([0x80, 0x10], [0x80 | 0x800, 0x200], 0x200),
+        ];
+        let glob_recs = [
+            glob_rec([0x80, SYNC_NONE], [0x10, 0x80]),
+            glob_rec([0x80, 0x80], [0x2 | 0x80, 0x800]),
+        ];
+        let groups = [
+            Group { kind: GROUP_TEXTURE, count: tex_recs.len() as u32, records: tex_recs.as_ptr().cast() },
+            Group { kind: GROUP_BUFFER, count: buf_recs.len() as u32, records: buf_recs.as_ptr().cast() },
+            Group { kind: GROUP_GLOBAL, count: glob_recs.len() as u32, records: glob_recs.as_ptr().cast() },
+            Group { kind: GROUP_TEXTURE, count: 0, records: std::ptr::null() },
+        ];
+        let p = analyze(groups.len() as u32, groups.as_ptr().cast(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(p, BarrierPlan::default());
+        assert!(touched.is_empty());
+
+        // LAYOUT_UNDEFINED -> SHADER_RESOURCE with ACCESS_COMMON is NOT elided.
+        let undef_rec = [tex_rec([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, 0x80], [LAYOUT_UNDEFINED, 6], 0x300)];
+        let g_undef = [Group { kind: GROUP_TEXTURE, count: 1, records: undef_rec.as_ptr().cast() }];
+        let p = analyze(1, g_undef.as_ptr().cast(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(
+            p,
+            BarrierPlan { need_barrier: true, global_barrier: false, any_buffer: false, any_texture: true, orders_indirect: false }
+        );
+        assert_eq!(touched, vec![0x300]);
+
+        // LAYOUT_COMMON (0) with ACCESS_COMMON is NOT elided.
+        let common_rec = [tex_rec([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, 0x80], [0, 6], 0x400)];
+        let g_common = [Group { kind: GROUP_TEXTURE, count: 1, records: common_rec.as_ptr().cast() }];
+        let p = analyze(1, g_common.as_ptr().cast(), &mut touched, no_twin, &mut syncs);
+        assert!(p.need_barrier && p.any_texture && !p.any_buffer);
+        assert_eq!(touched, vec![0x400]);
+    }
+
+    #[test]
+    fn barrier_groups_scope_orders_indirect_and_fallbacks() {
+        use super::barrier_groups::*;
+        let mut touched = Vec::new();
+        let mut syncs: Vec<(usize, bool)> = Vec::new();
+        let no_twin = |_: usize| None;
+
+        // Buffer write -> shader read (does NOT order indirect).
+        let buf_non_ind = [BufferRecord {
+            sync: [0x80, 0x10],
+            access: [0x10, 0x80],
+            resource: 0x500,
+            offset: 0,
+            size: 256,
+        }];
+        let g1 = [Group { kind: GROUP_BUFFER, count: 1, records: buf_non_ind.as_ptr().cast() }];
+        let p = analyze(1, g1.as_ptr().cast(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(
+            p,
+            BarrierPlan { need_barrier: true, global_barrier: false, any_buffer: true, any_texture: true, orders_indirect: false }
+        );
+        assert!(touched.is_empty());
+
+        // Buffer write -> indirect argument read (orders indirect).
+        let buf_ind = [BufferRecord {
+            sync: [0x80, SYNC_EXECUTE_INDIRECT],
+            access: [0x10, ACCESS_INDIRECT_ARGUMENT],
+            resource: 0x500,
+            offset: 0,
+            size: 256,
+        }];
+        let g2 = [Group { kind: GROUP_BUFFER, count: 1, records: buf_ind.as_ptr().cast() }];
+        let p = analyze(1, g2.as_ptr().cast(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(
+            p,
+            BarrierPlan { need_barrier: true, global_barrier: false, any_buffer: true, any_texture: true, orders_indirect: true }
+        );
+
+        // Null pointer or overflow or unknown group falls back to full global barrier.
+        let p_null = analyze(1, std::ptr::null(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(
+            p_null,
+            BarrierPlan { need_barrier: true, global_barrier: true, any_buffer: true, any_texture: true, orders_indirect: true }
+        );
+        let p_over = analyze(MOST_GROUPS + 1, std::ptr::NonNull::<u8>::dangling().as_ptr(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(p_over, p_null);
+        let unknown_g = [Group { kind: 99, count: 1, records: buf_non_ind.as_ptr().cast() }];
+        let p_unk = analyze(1, unknown_g.as_ptr().cast(), &mut touched, no_twin, &mut syncs);
+        assert_eq!(p_unk, p_null);
+    }
+
+    #[test]
+    fn barrier_groups_depth_twin_uav_transitions() {
+        use super::barrier_groups::*;
+        let tex_rec = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2], resource: usize| TextureRecord {
+            sync,
+            access,
+            layout,
+            resource,
+            sub: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        };
+        let mut touched = Vec::new();
+        let mut syncs: Vec<(usize, bool)> = Vec::new();
+        let depth_res = 0xdead_0001usize;
+        let lookup = |res: usize| (res == depth_res).then_some(res);
+
+        // Entering UAV from depth write (even with SYNC_NONE) records depth -> twin (false).
+        let enter = [tex_rec([SYNC_NONE, 0x80], [0x20, 0x10], [4, LAYOUT_UNORDERED_ACCESS], depth_res)];
+        let g_enter = [Group { kind: GROUP_TEXTURE, count: 1, records: enter.as_ptr().cast() }];
+        let p = analyze(1, g_enter.as_ptr().cast(), &mut touched, lookup, &mut syncs);
+        assert!(p.need_barrier && p.global_barrier);
+        assert_eq!(syncs, vec![(depth_res, false)]);
+
+        // Leaving UAV to shader resource records twin -> depth (true).
+        let leave = [tex_rec([0x80, 0x10], [0x10, 0x80], [LAYOUT_UNORDERED_ACCESS, 6], depth_res)];
+        let g_leave = [Group { kind: GROUP_TEXTURE, count: 1, records: leave.as_ptr().cast() }];
+        let p = analyze(1, g_leave.as_ptr().cast(), &mut touched, lookup, &mut syncs);
+        assert!(p.need_barrier && p.global_barrier);
+        assert_eq!(syncs, vec![(depth_res, true)]);
+
+        // UNDEFINED <-> UAV or UAV -> UAV does not push a twin copy.
+        let noop_twin = [
+            tex_rec([SYNC_NONE, 0x80], [ACCESS_NO_ACCESS, 0x10], [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], depth_res),
+            tex_rec([0x80, 0x80], [0x10, 0x10], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS], depth_res),
+            tex_rec([0x80, SYNC_NONE], [0x10, ACCESS_NO_ACCESS], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED], depth_res),
+        ];
+        let g_noop = [Group { kind: GROUP_TEXTURE, count: 3, records: noop_twin.as_ptr().cast() }];
+        let p = analyze(1, g_noop.as_ptr().cast(), &mut touched, lookup, &mut syncs);
+        assert!(syncs.is_empty());
+        assert!(!p.global_barrier);
+        // Middle record (UAV -> UAV) still requires a texture barrier.
+        assert!(p.need_barrier && p.any_texture);
     }
 }

@@ -2855,6 +2855,9 @@ enum {
 // indirect argument buffers, so clamp look-ahead may batch across it while
 // the barrier itself still executes at its exact stream position.
 static const u64 K_BARRIER_NO_IND = 1ull << 32;
+static const u64 K_BARRIER_NO_BUF = 1ull << 33;
+static const u64 K_BARRIER_NO_TEX = 1ull << 34;
+enum { DIRTY_BUF = 1, DIRTY_TEX = 2, DIRTY_ALL = 3 };
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -3795,7 +3798,7 @@ static NTSTATUS submit(void *p)
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
                         st_icc += 1;
-                        compute_dirty = 1;
+                        compute_dirty = DIRTY_ALL;
                         compute_wrote_since_enc = 1;
                         break;
                     }
@@ -3903,7 +3906,7 @@ static NTSTATUS submit(void *p)
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
                     st_icc += records;
-                    compute_dirty = 1;
+                    compute_dirty = DIRTY_ALL;
                     compute_wrote_since_enc = 1;
                     break;
                 }
@@ -3974,19 +3977,27 @@ static NTSTATUS submit(void *p)
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
                 st_disp++;
-                compute_dirty = 1;
+                compute_dirty = DIRTY_ALL;
                 compute_wrote_since_enc = 1;
                 break;
-            case K_BARRIER:
+            case K_BARRIER: {
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
-                if (compute && compute_dirty) {
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    st_bc++;
-                    compute_dirty = 0;
+                int req_buf = (header & K_BARRIER_NO_BUF) == 0;
+                int req_tex = (header & K_BARRIER_NO_TEX) == 0;
+                int req = (req_buf ? DIRTY_BUF : 0) | (req_tex ? DIRTY_TEX : 0);
+                if (compute) {
+                    int hit = compute_dirty & req;
+                    if (hit) {
+                        MTLBarrierScope sc = ((hit & DIRTY_BUF) ? MTLBarrierScopeBuffers : 0)
+                            | ((hit & DIRTY_TEX) ? MTLBarrierScopeTextures : 0);
+                        [compute memoryBarrierWithScope:sc];
+                        st_bc++;
+                        compute_dirty &= ~req;
+                    }
+                    if ((header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 }
-                if (compute && (header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 if (render && render_dirty) {
                     [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                        afterStages:ALL_RENDER
@@ -3997,6 +4008,7 @@ static NTSTATUS submit(void *p)
                 if (rfence_armed) render_barrier_pending = 1;
                 END_BLIT
                 break;
+            }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
                 BLIT
@@ -4583,7 +4595,7 @@ static NTSTATUS submit(void *p)
                                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                             }
                             GPROF_TAG(4);
-                            compute_dirty = 1;
+                            compute_dirty = DIRTY_ALL;
                         }
                         if (any_native) {
                             if (blit && depth_scratch_dirty) {
@@ -4806,7 +4818,7 @@ static NTSTATUS submit(void *p)
                                         [compute setTexture:exp_tex atIndex:0];
                                         [compute setTexture:exp_r16 atIndex:1];
                                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                                        compute_dirty = 1;
+                                        compute_dirty = DIRTY_ALL;
                                     }
                                 }
                             }
@@ -4915,7 +4927,7 @@ static NTSTATUS submit(void *p)
                                     [compute setTexture:snap_d atIndex:1];
                                     [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                                    compute_dirty = 1;
+                                    compute_dirty = DIRTY_ALL;
                                     d_ok = 1;
                                 }
                             }

@@ -367,6 +367,9 @@ pub(crate) struct Recording {
     cache_unmap_epoch: u64,
     cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
+    /// Reusable scratch buffers for `barrier_groups` (avoiding per-call allocs).
+    barrier_touched: Vec<usize>,
+    barrier_syncs: Vec<(Arc<MetalTexture>, bool)>,
 }
 
 const REC_WRAP_SETS: usize = 32;
@@ -2329,8 +2332,72 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     0
 }
 
-extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
-    barrier(this, 0, std::ptr::null());
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    with_state(this, |r| {
+        let mut touched = std::mem::take(&mut r.barrier_touched);
+        let mut syncs = std::mem::take(&mut r.barrier_syncs);
+        let plan = crate::batch::barrier_groups::analyze(
+            count,
+            groups,
+            &mut touched,
+            |res| {
+                let t = crate::metal::texture::texture(res as This)?;
+                (format::has_depth(t.format) && t.depth_twin().is_some()).then_some(t)
+            },
+            &mut syncs,
+        );
+        if !plan.need_barrier && syncs.is_empty() {
+            r.barrier_touched = touched;
+            r.barrier_syncs = syncs;
+            return;
+        }
+        if plan.global_barrier {
+            r.flush_pending_clears();
+            r.end_pass();
+            if plan.need_barrier {
+                r.current.stream.barrier_scoped(true, true, plan.orders_indirect);
+            }
+        } else {
+            let hits_target = plan.any_texture
+                && r.pass.is_some()
+                && touched.iter().any(|&res_addr| {
+                    let res = res_addr as This;
+                    let direct = r.colors.iter().flatten().any(|c| c.resource == res)
+                        || r.depth.is_some_and(|d| d.resource == res);
+                    if direct {
+                        return true;
+                    }
+                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                        return false;
+                    };
+                    r.colors
+                        .iter()
+                        .flatten()
+                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        || r.depth.is_some_and(|d| {
+                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                        })
+                });
+            for &res_addr in &touched {
+                r.flush_clears_for(res_addr as This);
+            }
+            if r.pass.is_some() && (hits_target || plan.orders_indirect) {
+                r.end_pass();
+            }
+            if plan.need_barrier {
+                r.current.stream.barrier_scoped(plan.any_buffer, plan.any_texture, plan.orders_indirect);
+            }
+        }
+        for (t, to_depth) in syncs.drain(..) {
+            let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
+            r.use_depth_twin(&t, side, !to_depth);
+        }
+        r.barrier_touched = touched;
+        r.barrier_syncs = syncs;
+    });
 }
 
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {

@@ -79,6 +79,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
+Any `MACBOX_METAL_STATS` level also times named CPU paths (command-list recording by kind, `ExecuteCommandLists` and its texture upload passes, view writes, texture lookups). Every 5 s a `metal timers` line gives each one's milliseconds and calls per frame and its longest call (`list.draw=2.31(n=2150.4,max=0.9)`), and `metal long frame` names those that took 1 ms or more in that frame (`timers=`). Calls before the first present are not counted. Without the variable each timed call costs one atomic load; with it, also two clock reads and two to six relaxed atomic operations.
+
 ## Controllers
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).

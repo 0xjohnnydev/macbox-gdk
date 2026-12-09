@@ -162,6 +162,9 @@ mod mac_switches;
 mod marks;
 mod memory_kinds;
 mod sync_census;
+// mac: named stopwatches for `MACBOX_METAL_STATS`; plain std, so its tests
+// run everywhere.
+mod stopwatch;
 mod switch;
 #[cfg(windows)]
 mod tdr;

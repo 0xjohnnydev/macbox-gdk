@@ -3,7 +3,10 @@
 //! Each [`Timer`] sums its calls' time, counts them and keeps the longest,
 //! timed while a guard lives (`let _t = stopwatch::scope(Timer::X);`).
 //! Scopes nest (an inner timer's time is also in the outer one's) and run
-//! on any thread; sums are over all threads.
+//! on any thread; sums are over all threads, so timers of threads that run
+//! side by side (DirectStorage's workers) can sum to more than a frame.
+//! Something that starts on one thread and ends on another (a DirectStorage
+//! request) is timed from a start tick instead ([`start`], [`add_since`]).
 //!
 //! "metal long frame" gets `timers=` with the timers that took
 //! [`FRAME_MIN_MS`] or more in that frame (`name=<ms>(n=<calls>,max=<ms>)`);
@@ -32,7 +35,7 @@ macro_rules! timers {
     ($($timer:ident = $name:literal, $doc:literal;)* @tests $($t:ident = $tn:literal;)*) => {
         /// A timed place.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum Timer {
+        pub enum Timer {
             $(#[doc = $doc] $timer,)*
             $(#[cfg(test)] $t,)*
         }
@@ -54,6 +57,22 @@ timers! {
     DescView = "desc.view", "writing a shader view or sampler into descriptor memory";
     TexLookup = "tex.lookup", "finding the Metal texture of a title texture (made on first use)";
     TexMake = "tex.make", "making a Metal texture";
+    DsEnqueue = "ds.enqueue",
+        "a DirectStorage EnqueueRequest or EnqueueStatus on the title's thread, \
+         waits on a full queue included";
+    DsStatus = "ds.status",
+        "a DirectStorage status entry pending, from EnqueueStatus until a worker writes it: \
+         the longest the title can have waited on it (across threads, not a call)";
+    DsWorker = "ds.worker", "a DirectStorage worker running one request, whole";
+    DsWorkerRead = "ds.worker.read", "reading its source (a file, or memory)";
+    DsWorkerInflate = "ds.worker.inflate", "inflating zlib data";
+    DsWorkerBcpack = "ds.worker.bcpack", "decoding BCPack data";
+    DsWorkerPages = "ds.worker.pages",
+        "finding and mapping its physical pages (waits for GPU work on them included), and copying \
+         into them when they are not written in place";
+    DsWorkerReport = "ds.worker.report",
+        "telling the title's views where the written pages show \
+         (inside ds.worker.pages when copied)";
     @tests TestOuter = "test.outer"; TestInner = "test.inner";
 }
 
@@ -149,9 +168,25 @@ fn add(timer: Timer, ticks: u64) {
     }
 }
 
+/// A start tick for [`add_since`], for what ends on another thread; 0
+/// with the timers off.
+#[inline]
+pub fn start() -> u64 {
+    if on() { ticks() } else { 0 }
+}
+
+/// Adds the time since `start` ([`start`]) to `timer` as one call; nothing
+/// for a start of 0.
+#[inline]
+pub fn add_since(timer: Timer, start: u64) {
+    if start != 0 {
+        add(timer, ticks().saturating_sub(start));
+    }
+}
+
 /// Times its own life into a timer ([`scope`]).
 #[must_use = "a scope times until it is dropped"]
-pub(crate) struct Scope {
+pub struct Scope {
     timer: Timer,
     /// The clock at the start; 0 with the timers off.
     start: u64,
@@ -168,7 +203,7 @@ impl Drop for Scope {
 
 /// Times from now until the returned guard is dropped.
 #[inline]
-pub(crate) fn scope(timer: Timer) -> Scope {
+pub fn scope(timer: Timer) -> Scope {
     Scope {
         timer,
         start: if on() { ticks() } else { 0 },
@@ -356,6 +391,34 @@ mod tests {
         threads.into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(snap.take(false).count[INNER], 400);
         force(false);
+    }
+
+    #[test]
+    fn a_start_tick_is_added_on_another_thread() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        force(false);
+        let mut snap = Snap::default();
+        snap.take(false);
+        assert_eq!(start(), 0);
+        add_since(Timer::TestInner, 0);
+        assert_eq!(inner(&snap.take(false)), (0, 0, 0));
+
+        force(true);
+        // As a DirectStorage status entry: enqueued here, written by a worker.
+        let since = start();
+        assert_ne!(since, 0);
+        std::thread::sleep(Duration::from_millis(2));
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            add_since(Timer::TestInner, since);
+        });
+        worker.join().unwrap();
+        force(false);
+        let d = snap.take(false);
+        let (ticks, calls, max) = inner(&d);
+        assert_eq!((calls, max), (1, ticks));
+        // Both sleeps (3 ms) are in it.
+        assert!(d.ms(ticks) >= 2.5, "{} ms", d.ms(ticks));
     }
 
     #[test]

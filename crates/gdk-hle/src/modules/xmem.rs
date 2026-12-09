@@ -1044,6 +1044,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         (within, done) = (0, done + k);
     }
     // Where the pages show once written (see `PageWindow`).
+    let _t = gdk_gpu::stopwatch::scope(gdk_gpu::stopwatch::Timer::DsWorkerReport);
     report_written(&shown_at(pages.get(offset / PAGE..(offset + data.len()).div_ceil(PAGE)).unwrap_or(&[])));
     true
 }
@@ -1066,6 +1067,7 @@ pub(crate) struct PageWindow {
 
 impl Drop for PageWindow {
     fn drop(&mut self) {
+        let _t = gdk_gpu::stopwatch::scope(gdk_gpu::stopwatch::Timer::DsWorkerReport);
         report_written(&shown_at(&self.pages));
     }
 }

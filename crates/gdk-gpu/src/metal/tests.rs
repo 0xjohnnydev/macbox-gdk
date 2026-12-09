@@ -813,6 +813,34 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     assert_eq!(run(Some(1), NARROW), NARROW, "narrow mode clamps the same record");
     memory.words()[0] = WIDE + 1;
     assert_eq!(run(Some(1), WIDE), NARROW, "a record past the wide limit falls back to the narrow cap");
+
+    // Both direct and indirect dispatches can produce a later argument record.
+    const GENERATED: u64 = 0x300;
+    let counter = (w.gpu + 0x200).to_le_bytes();
+    let generated = (w.gpu + GENERATED).to_le_bytes();
+    let indirect = |s: &mut Stream, offset, arguments: &[u8]| {
+        let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments };
+        s.indirect(what, (w.handle, offset), 16, 1, Some((w.handle, 0x100)), WIDE);
+    };
+    for indirect_writer in [false, true] {
+        let words = memory.words();
+        words[..3].copy_from_slice(&[1, 1, 1]);
+        words[0x100 / 4] = 1;
+        words[0x200 / 4] = 0;
+        words[GENERATED as usize / 4..][..3].copy_from_slice(&[0, 1, 1]);
+        let mut s = Stream::default();
+        indirect(&mut s, 0, &counter);
+        if indirect_writer {
+            indirect(&mut s, 0, &generated);
+        } else {
+            s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &generated, [1, 1, 1]);
+        }
+        indirect(&mut s, GENERATED, &counter);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        assert_eq!(memory.words()[0x200 / 4], 2, "clamping must read the arguments written by the GPU (indirect writer {indirect_writer})");
+    }
     m.release(w.handle);
     m.release(pipeline.handle);
 }

@@ -45,6 +45,8 @@ pub(crate) struct Raster {
 /// A title pipeline on Metal.
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
+    /// Whether a compute dispatch can change another dispatch's arguments.
+    pub(crate) compute_may_write_buffers: bool,
     pub(crate) mesh: bool,
     /// The compute or render pipeline.
     pub(crate) handle: Handle,
@@ -332,7 +334,7 @@ impl MetalPipeline {
         let container = |shader: &gdk_shader::emit::HostShader, v: Visibility| {
             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
         };
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let c = match container(host[0].0, Visibility::All) {
                 Ok(c) => c,
                 Err(e) => {
@@ -340,10 +342,16 @@ impl MetalPipeline {
                     return refuse(2, "container", shaders);
                 }
             };
+            let shader = cs.translated()?;
+            let compute_may_write_buffers = shader.host.memory_writes
+                || shader.host.heap_writes
+                || !shader.host.root_uavs.is_empty()
+                || shader.used.iter().any(|u| matches!(u.kind, gdk_shader::ResourceType::Uav | gdk_shader::ResourceType::Other(_)));
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             return match m.compute_pipeline(&c) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
+                    compute_may_write_buffers,
                     mesh: false,
                     handle: p.handle,
                     threads: p.threads,
@@ -417,6 +425,7 @@ impl MetalPipeline {
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
+            compute_may_write_buffers: false,
             mesh: is_mesh,
             handle: pipeline.handle,
             threads: pipeline.threads,

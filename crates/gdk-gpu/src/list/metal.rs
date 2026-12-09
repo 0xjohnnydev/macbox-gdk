@@ -2184,6 +2184,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.apply_pending_twin_uses();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        if !p.compute_may_write_buffers {
+            r.current.stream.mark_dispatch_without_buffer_writes();
+        }
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
@@ -2612,6 +2615,9 @@ impl Recording {
             self.apply_pending_twin_uses();
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
+            if !p.compute_may_write_buffers {
+                self.current.stream.mark_dispatch_without_buffer_writes();
+            }
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             self.arg_buf = arguments;

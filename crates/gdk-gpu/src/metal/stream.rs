@@ -225,6 +225,15 @@ impl Stream {
     /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
+    /// A direct or indirect compute dispatch proven not to write buffers.
+    const DISPATCH_NO_BUFFER_WRITES_BIT: u64 = 1u64 << 36;
+
+    pub(crate) fn mark_dispatch_without_buffer_writes(&mut self) {
+        let header = self.last_op - 1;
+        let kind = self.words[header] & 0xffff;
+        debug_assert!(kind == Kind::Dispatch as u64 || (kind == Kind::Indirect as u64 && self.words[self.last_op] == 2));
+        self.words[header] |= Self::DISPATCH_NO_BUFFER_WRITES_BIT;
+    }
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);

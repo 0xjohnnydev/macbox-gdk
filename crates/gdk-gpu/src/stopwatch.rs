@@ -28,6 +28,8 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+pub(crate) mod gaps;
+
 macro_rules! timers {
     ($($timer:ident = $name:literal, $doc:literal;)* @tests $($t:ident = $tn:literal;)*) => {
         /// A timed place.
@@ -155,13 +157,17 @@ pub(crate) struct Scope {
     timer: Timer,
     /// The clock at the start; 0 with the timers off.
     start: u64,
+    /// Its thread for the gaps ([`gaps`]); 0: not tracked.
+    gap: u8,
 }
 
 impl Drop for Scope {
     #[inline]
     fn drop(&mut self) {
         if self.start != 0 {
-            add(self.timer, ticks().saturating_sub(self.start));
+            let end = ticks();
+            add(self.timer, end.saturating_sub(self.start));
+            gaps::exit(self.gap, end);
         }
     }
 }
@@ -172,7 +178,9 @@ pub(crate) fn scope(timer: Timer) -> Scope {
     Scope {
         timer,
         start: if on() { ticks() } else { 0 },
+        gap: 0,
     }
+    .entered()
 }
 
 /// The sums as one reader (the frame, or the 5-second line) last saw them,

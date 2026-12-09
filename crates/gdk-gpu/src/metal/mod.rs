@@ -444,6 +444,8 @@ struct Presenting {
     report_ns: u64,
     /// The stopwatches' reads for the long-frame and 5-second lines.
     timers: crate::stopwatch::Reads,
+    /// The same for the title threads' gaps between timed calls.
+    gaps: crate::stopwatch::gaps::Reads,
 }
 
 /// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
@@ -522,6 +524,7 @@ impl Metal {
             && queue::stats_timing_on()
         {
             let timers = p.timers.frame_text();
+            let gaps = p.gaps.frame_text();
             let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
             tracing::info!(
                 frame,
@@ -538,12 +541,14 @@ impl Metal {
                 protection_ms = format_args!("{:.1}", d(7) / 1e3),
                 exceptions = d(8),
                 %timers,
+                %gaps,
                 "metal long frame"
             );
         }
         (p.sums, p.report_ns) = (sums, 0);
         if crate::stopwatch::on() {
             p.timers.presented();
+            p.gaps.presented();
         }
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
@@ -601,6 +606,8 @@ impl Metal {
                 );
                 let timers = p.timers.window_text(frames);
                 tracing::info!(frame, %timers, "metal timers");
+                let gaps = p.gaps.window_text();
+                tracing::info!(frame, %gaps, "metal gaps");
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);

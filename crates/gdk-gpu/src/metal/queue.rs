@@ -252,6 +252,8 @@ pub(crate) fn present(
     texture: Option<Arc<super::texture::MetalTexture>>,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
+    // The title's present is a call into the layer, not part of its gaps.
+    let _gap = crate::stopwatch::gaps::call();
     let Some(m) = super::metal() else {
         return;
     };

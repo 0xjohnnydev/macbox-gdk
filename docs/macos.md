@@ -81,6 +81,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 Any `MACBOX_METAL_STATS` level also times named CPU paths (command-list recording by kind, `ExecuteCommandLists` and its texture upload passes, view writes, texture lookups). Every 5 s a `metal timers` line gives each one's milliseconds and calls per frame and its longest call (`list.draw=2.31(n=2150.4,max=0.9)`), and `metal long frame` names those that took 1 ms or more in that frame (`timers=`). Calls before the first present are not counted. Without the variable each timed call costs one atomic load; with it, also two clock reads and two to six relaxed atomic operations.
 
+It also counts each title thread's gaps: the time from leaving its outermost timed call (or a present) to its next timed call, when 10 ms or longer. That is the title's own work and waits, plus any untimed call into MacBox. `metal long frame` gets `gaps=` with each thread's gaps that ended in that frame (`t0=42.0(n=2,max=30.0)`), and every 5 s a `metal gaps` line gives the same for the gaps since the last one. Threads are numbered in the order they first make a timed call; MacBox's own named threads are left out. Whether a thread ran or waited in a gap is not shown.
+
 ## Controllers
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).

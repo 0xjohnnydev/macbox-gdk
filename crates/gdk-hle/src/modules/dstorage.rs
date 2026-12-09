@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use gdk_formats::bcpack::{self, Tables};
+use gdk_gpu::stopwatch::{self, Timer};
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
@@ -826,6 +827,7 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            stopwatch::add_since(Timer::DsStatus, status.since);
         }
     }
 }
@@ -911,6 +913,9 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
+    /// mac: the stopwatch's tick at EnqueueStatus, for `ds.status` when
+    /// the entry is written ([`stopwatch::start`]).
+    since: u64,
 }
 
 impl Drop for Status {
@@ -920,6 +925,14 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn new(array: Array, index: u32) -> Status {
+        Status {
+            array,
+            index,
+            since: stopwatch::start(),
+        }
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -945,12 +958,13 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(Status::new(array, index)));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
 /// submits on its own once half of it is enqueued, as the console does.
 fn queue(this: QueueRef, command: Command) {
+    let _t = stopwatch::scope(Timer::DsEnqueue);
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -1040,6 +1054,7 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    let _t = stopwatch::scope(Timer::DsWorker);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1095,9 +1110,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let _t = stopwatch::scope(Timer::DsWorkerBcpack);
+            bcpack::decode(bc, source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1113,6 +1131,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let _t = stopwatch::scope(Timer::DsWorkerInflate);
     miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
         .map_err(|status| {
             tracing::debug!(?status, "dstorage: zlib stream");
@@ -1240,6 +1259,7 @@ static READING: AtomicU64 = AtomicU64::new(0);
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    let _t = stopwatch::scope(Timer::DsWorkerRead);
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len` bytes until completion.
         out.copy_from_slice(unsafe {
@@ -1298,13 +1318,21 @@ fn into_destination(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
+    let window = {
+        let _t = stopwatch::scope(Timer::DsWorkerPages);
+        super::xmem::page_window(&list(), offset, len)
+    };
+    if let Some(mut window) = window {
         return fill(window.bytes()).map(drop);
     }
     let mut data = Scratch::new(len);
     let n = fill(&mut data)?;
     let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, &data[..n]) {
+    let written = {
+        let _t = stopwatch::scope(Timer::DsWorkerPages);
+        super::xmem::write_physical(&pages, offset, &data[..n])
+    };
+    if written {
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1742,7 +1770,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status::new(array, 0)));
         read(&mut l, 1, 0, 16); // raw read on another lane: 0 staging
         l.submit(0);
         l.submit(1);
@@ -1788,7 +1816,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2018,7 +2046,7 @@ mod tests {
         read(&mut l, 0, PAGE_DESTINATION, 16);
         read(&mut l, 0, 0, 16);
         add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status::new(array, 0)));
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2051,7 +2079,7 @@ mod tests {
             add_ref_instance(array);
             // SAFETY: an array we created.
             unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         let mut started = Vec::new();

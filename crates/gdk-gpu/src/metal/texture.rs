@@ -1138,6 +1138,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::TexLookup);
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     texture_of(memory as usize, &desc)
 }
@@ -1146,6 +1147,7 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.
 pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::TexLookup);
     let (memory, mut desc) = crate::resource::texture_memory(resource)?;
     let own = texture_of(memory as usize, &desc)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
@@ -1257,6 +1259,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     if raw_format == mtl::INVALID {
         return None;
     }
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::TexMake);
     let samples = desc.sample_count.max(1);
     // Apple GPUs do not allow `MTLTextureUsageShaderWrite` on RGB9E5Float,
     // so titles alias RGB9E5 textures as R32_UINT UAVs. Allocate single-sample

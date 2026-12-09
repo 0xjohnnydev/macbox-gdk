@@ -1934,6 +1934,7 @@ impl Recording {
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::ListDraw);
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
@@ -1961,6 +1962,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::ListDraw);
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
@@ -2013,6 +2015,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 }
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::ListDraw);
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
@@ -2150,6 +2153,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::ListDispatch);
     with(this, |r| {
         if held_back(r.pipeline as This) {
             return;
@@ -2757,6 +2761,7 @@ impl Recording {
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::ListIndirect);
     super::count_draw();
     with(this, |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {

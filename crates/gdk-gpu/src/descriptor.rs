@@ -1328,6 +1328,7 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::DescView);
     record_as(handle, view, crate::mac_switches::view_inline());
 }
 

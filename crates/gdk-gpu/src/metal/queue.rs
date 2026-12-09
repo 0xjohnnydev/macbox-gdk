@@ -539,6 +539,7 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::QueueExecute);
     workers();
     let timed = stats_timing_on();
     if timed {
@@ -648,6 +649,7 @@ fn upload_viewed() {
     if super::metal().is_none() {
         return;
     }
+    let _t = crate::stopwatch::scope(crate::stopwatch::Timer::QueueExecuteUpload);
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
     let mut staging = if full {

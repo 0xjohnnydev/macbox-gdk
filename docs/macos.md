@@ -79,6 +79,12 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
+With `MACBOX_METAL_STATS` enabled, the `bar_tex` field in `stats/frame` reports emitted compute (`c`)
+and render (`r`) memory barriers sourced from texture-only requests. The `cpu` value is the time
+spent calling the Metal encoder for those barriers, averaged per frame. The existing `bar` field
+includes these calls in its totals. Redundant commands, implicit barriers and encoder fences are
+outside the `bar_tex` tally. The GPU wait time is separate from the CPU encoding time.
+
 ## Controllers
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).

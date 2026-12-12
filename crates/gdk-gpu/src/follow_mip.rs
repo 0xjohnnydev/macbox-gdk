@@ -38,6 +38,23 @@
 //! 5-second "metal texture follow" line next to "metal cpu breakdown"
 //! (`MACBOX_METAL_STATS`), printed only with the switch on
 //! ([`take_window_text`]).
+//!
+//! **`MACBOX_TEX_SKIP_UNNAMED=1`** (default off; only with
+//! `MACBOX_TEX_FOLLOW_MIN=1`, else logged as ignored; [`skip_on`]). A title
+//! may write a texture's first view into a descriptor it frees again before
+//! any draw, and name the levels it samples later. With this switch the
+//! upload drains (`refresh_untried`, `refresh_viewed` with its sweep) leave
+//! out a following texture that was never uploaded (no pass ever planned
+//! it) and that no live descriptor slot names at the drain ([`skip`]): it
+//! stays untried. When a slot names it again, the slot waits for its upload
+//! as for any texture never uploaded, from the level the followed view then
+//! gives. Copy sources and the upscaler's inputs upload it first as they
+//! upload any texture; copy destinations and a present of a display plane
+//! do so too. One turning GPU-written where nothing can upload it first (an
+//! unordered-access view, a render target, a lookup by a flagged resource
+//! at its memory, a GPU write with no upload before) is counted (`found=`,
+//! must stay 0) and owed its upload: the next drain, which runs before any
+//! list recorded after it, uploads it though GPU-written.
 
 // Off Windows only the rules and their tests are used.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -95,6 +112,71 @@ fn init() -> bool {
         );
     }
     on
+}
+
+/// `MACBOX_TEX_SKIP_UNNAMED`: 0: not asked; 1: off (or ignored); 2: on.
+static SKIP: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `MACBOX_TEX_SKIP_UNNAMED` as asked on this thread only.
+    static FORCE_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: `MACBOX_TEX_SKIP_UNNAMED` as `Some(asked)` for this thread's
+/// drains and consumers (`None`: as the process).
+#[cfg(test)]
+pub(crate) fn force_skip(v: Option<bool>) {
+    FORCE_SKIP.with(|f| f.set(v));
+}
+
+/// Whether `MACBOX_TEX_SKIP_UNNAMED=1` applies: asked and
+/// `MACBOX_TEX_FOLLOW_MIN=1` ([`skip_applies`]). One relaxed load after
+/// the first call (each drain asks once).
+pub(crate) fn skip_on() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = FORCE_SKIP.with(|f| f.get()) {
+        return skip_applies(asked, on());
+    }
+    match SKIP.load(Relaxed) {
+        0 => skip_init(),
+        s => s == 2,
+    }
+}
+
+/// The skip switch applies only with the follow switch (the textures it
+/// leaves out are following ones, uploaded later from their followed level).
+pub(crate) fn skip_applies(asked: bool, follow: bool) -> bool {
+    asked && follow
+}
+
+#[cold]
+fn skip_init() -> bool {
+    let asked = std::env::var_os("MACBOX_TEX_SKIP_UNNAMED").is_some_and(|v| v == "1");
+    let on = skip_applies(asked, on());
+    if SKIP.swap(if on { 2 } else { 1 }, Relaxed) == 0 && asked {
+        if on {
+            tracing::info!(
+                "MACBOX_TEX_SKIP_UNNAMED=1: a following texture never uploaded that no live descriptor names is not uploaded at the drains"
+            );
+        } else {
+            tracing::warn!("MACBOX_TEX_SKIP_UNNAMED=1 ignored: it needs MACBOX_TEX_FOLLOW_MIN=1");
+        }
+    }
+    on
+}
+
+/// The skip rule: a drain leaves a texture out when it follows its views,
+/// was never uploaded (`tried` false and no pass ever planned it: `held`
+/// none), no upload of it is running, and no live descriptor slot names it.
+pub(crate) fn skip(
+    follows: bool,
+    tried: bool,
+    held: u8,
+    uploading: bool,
+    live_slots: usize,
+) -> bool {
+    follows && !tried && held == NONE && !uploading && live_slots == 0
 }
 
 /// Frames the followed level must stay above the held one before the watch
@@ -263,9 +345,23 @@ pub(crate) enum C {
     /// Views made (or a cached one written again) finer than the held level
     /// with no upload of them due: must stay 0.
     Unheld,
+    /// `MACBOX_TEX_SKIP_UNNAMED`: textures a drain left out (each counted
+    /// once, at its first skip).
+    Skip,
+    /// Textures left out and never uploaded turning GPU-written where
+    /// nothing can upload them first (must stay 0; each is then owed its
+    /// upload, made by the next drain).
+    Found,
+    /// Late descriptor slots whose last entry, taken before a drain's
+    /// passes, viewed a texture left out and never uploaded after them:
+    /// kept back for the next drain.
+    Late,
+    /// Late entries written that view a texture left out and never
+    /// uploaded (must stay 0).
+    LateUnup,
 }
 
-pub(crate) const COUNTS: usize = C::Unheld as usize + 1;
+pub(crate) const COUNTS: usize = C::LateUnup as usize + 1;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -318,12 +414,31 @@ pub(crate) fn text(now: &[u64; COUNTS], before: &[u64; COUNTS], on: bool) -> Str
     )
 }
 
-/// The 5-second line's `fol=`: what the counters added since its last call.
+/// ` skip=[...]`: what `MACBOX_TEX_SKIP_UNNAMED`'s counters added from
+/// `before` to `now`: textures left out, `found=` (must stay 0), `late=`
+/// slots kept back a drain, `late_unup=` (must stay 0).
+pub(crate) fn skip_text(now: &[u64; COUNTS], before: &[u64; COUNTS]) -> String {
+    let d = |c: C| now[c as usize].wrapping_sub(before[c as usize]);
+    format!(
+        " skip=[{} found={} late={} late_unup={}]",
+        d(C::Skip),
+        d(C::Found),
+        d(C::Late),
+        d(C::LateUnup)
+    )
+}
+
+/// The 5-second line's `fol=`: what the counters added since its last call
+/// (with [`skip_text`] after it when the skip switch applies).
 pub(crate) fn take_window_text() -> String {
     static WINDOW: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
     let now: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     let before: [u64; COUNTS] = std::array::from_fn(|i| WINDOW[i].swap(now[i], Relaxed));
-    text(&now, &before, on())
+    let mut text = text(&now, &before, on());
+    if skip_on() {
+        text.push_str(&skip_text(&now, &before));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -523,6 +638,65 @@ mod tests {
         assert_eq!(
             text(&now, &now, true),
             "[lower=0 rise=0 retrack=0 copy_to=0 below=0 unheld=0]"
+        );
+    }
+
+    #[test]
+    fn skip_unnamed_rule_takes_only_a_following_texture_never_uploaded_and_unnamed() {
+        assert!(
+            skip(true, false, NONE, false, 0),
+            "the first view's texture after its slot went"
+        );
+        assert!(
+            !skip(false, false, NONE, false, 0),
+            "a texture that does not follow: as today"
+        );
+        assert!(
+            !skip(true, true, NONE, false, 0),
+            "uploaded once (or tried): as today"
+        );
+        assert!(
+            !skip(true, false, 3, false, 0),
+            "a pass planned it: as today"
+        );
+        assert!(
+            !skip(true, false, NONE, true, 0),
+            "an upload of it is running: as today"
+        );
+        assert!(
+            !skip(true, false, NONE, false, 1),
+            "a live slot names it: uploaded"
+        );
+    }
+
+    #[test]
+    fn skip_unnamed_applies_only_with_follow_min() {
+        assert!(skip_applies(true, true));
+        assert!(
+            !skip_applies(true, false),
+            "asked without MACBOX_TEX_FOLLOW_MIN: ignored"
+        );
+        assert!(!skip_applies(false, true));
+        force(Some((false, 0)));
+        force_skip(Some(true));
+        assert!(!skip_on(), "ignored without the follow switch");
+        force(Some((true, 0)));
+        assert!(skip_on());
+        force_skip(Some(false));
+        assert!(!skip_on(), "off");
+        force_skip(None);
+        force(None);
+    }
+
+    #[test]
+    fn skip_unnamed_text() {
+        let before = [0; COUNTS];
+        let mut now = [0; COUNTS];
+        now[C::Skip as usize] = 3;
+        now[C::Late as usize] = 1;
+        assert_eq!(
+            skip_text(&now, &before),
+            " skip=[3 found=0 late=1 late_unup=0]"
         );
     }
 }

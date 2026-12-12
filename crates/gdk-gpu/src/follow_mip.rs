@@ -39,8 +39,8 @@
 //! (`MACBOX_METAL_STATS`), printed only with the switch on
 //! ([`take_window_text`]).
 
-// The Metal texture code uses these from the next commit; until then only the tests do.
-#![allow(dead_code)]
+// Off Windows only the rules and their tests are used.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU64};

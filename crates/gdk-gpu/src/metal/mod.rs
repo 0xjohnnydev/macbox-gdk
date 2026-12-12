@@ -592,6 +592,10 @@ impl Metal {
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );
+                // mac: `MACBOX_TEX_FOLLOW_MIN`'s counters (only with it on).
+                if crate::follow_mip::on() {
+                    tracing::info!(frame, fol = %crate::follow_mip::take_window_text(), "metal texture follow");
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);

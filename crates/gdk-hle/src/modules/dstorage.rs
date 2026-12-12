@@ -141,7 +141,23 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    // mac (`MACBOX_DSTORAGE_MEMCACHE`, [`super::dscache`]): the file's size
+    // and time, read once here, for the cache's keys.
+    let cache = super::dscache::on()
+        .then(|| file.metadata().ok())
+        .flatten()
+        .map(|m| {
+            use std::os::windows::fs::MetadataExt;
+            super::dscache::FileId::new(&name, m.file_size(), m.last_write_time())
+        });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            file,
+            path: name,
+            cache,
+        },
+    );
     put(out, file)
 }
 
@@ -273,6 +289,8 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    /// mac: what names it in the decode cache's keys (cache off: none).
+    cache: Option<super::dscache::FileId>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1076,6 +1094,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
+    // mac (`MACBOX_DSTORAGE_MEMCACHE`, [`super::dscache`]; off: one cached
+    // load): a BCPack result kept from an earlier request of the same key is
+    // copied in instead of read and decoded (with `_CHECK=1`, decoded anyway
+    // and compared).
+    let cached = if bc != 0 { cached(request) } else { None };
+    if let Some((cache, _, Some(bytes))) = &cached
+        && !cache.check.load(Ordering::Relaxed)
+    {
+        return into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes[..out.len()]);
+            Ok(out.len())
+        })
+        .map_err(|hr| fail(hr, "copying a cached result"));
+    }
     let mut source_buf = None;
     let source: &[u8] = if options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `source_size` bytes until completion.
@@ -1094,11 +1126,22 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if let Some((cache, key, kept)) = &cached
+            && n == size
+        {
+            match kept {
+                None => cache.put(key.clone(), &out[..n]),
+                Some(bytes) => cache.compare(key, bytes, &out[..n]),
+            }
+        }
+        Ok(n)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1107,6 +1150,44 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// mac: a request's place in the decode cache: the cache, the key and the
+/// result kept for it, if any.
+type Cached = (
+    &'static super::dscache::Cache,
+    super::dscache::Key,
+    Option<std::sync::Arc<[u8]>>,
+);
+
+/// mac: the decode cache's entry for a BCPack request read from a file
+/// (`None`: the cache is off or the request reads memory).
+fn cached(request: &Request) -> Option<Cached> {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let cache = super::dscache::cache()?;
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .cache
+        .as_ref()?;
+    let sizes = [
+        request.source_size,
+        request.intermediate_size,
+        request.destination_size,
+    ];
+    let key = super::dscache::Key::new(file, request.offset, sizes, request.options);
+    let kept = cache.get(&key);
+    cache.maybe_log(
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs()
+            + 1,
+    );
+    Some((cache, key, kept))
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1869,6 +1950,87 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
+    }
+
+    /// `MACBOX_DSTORAGE_MEMCACHE`: a BCPack request read from a file keeps
+    /// its result; a later request of the same key is served the kept bytes
+    /// without a decode (a planted wrong result shows it), and with
+    /// `_CHECK=1` it is decoded anyway, the difference counted and the entry
+    /// dropped. A memory source is never looked up.
+    #[test]
+    fn the_decode_cache_serves_a_repeated_bcpack_request() {
+        with_test_tables();
+        let cache = super::super::dscache::TEST_CACHE
+            .get_or_init(|| super::super::dscache::Cache::new(64 << 20, false));
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let (_dir, file) = file_with(&contents);
+        // SAFETY: the file object `open` made.
+        let id = unsafe { &*file.cast::<Instance<File>>() }
+            .state
+            .cache
+            .clone()
+            .expect("a cache id at open");
+        let key = super::super::dscache::Key::new(&id, 100, [88, 0, 16], 4 << 1);
+        let run = |out: &mut [u8; 16]| {
+            let (queue, array) = (new_queue(0), status_array(1));
+            enqueue(
+                queue,
+                &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88),
+            );
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK);
+            void(queue, 0x40);
+        };
+        let mut out = [0u8; 16];
+        run(&mut out);
+        assert_eq!(out, bc4_blocks());
+        assert_eq!(
+            cache.get(&key).as_deref(),
+            Some(&bc4_blocks()[..]),
+            "kept at first sight"
+        );
+        // A wrong result in its place: served as kept, not decoded.
+        cache.drop_key(&key);
+        cache.put(key.clone(), &[0x5a; 16]);
+        let mut out = [0u8; 16];
+        run(&mut out);
+        assert_eq!(
+            out, [0x5a; 16],
+            "the second request was decoded, not served from the cache"
+        );
+        // With the check: decoded, the difference counted, the entry dropped.
+        let mismatches = cache.counters.mismatches.load(Ordering::Relaxed);
+        cache.check.store(true, Ordering::Relaxed);
+        let mut out = [0u8; 16];
+        run(&mut out);
+        cache.check.store(false, Ordering::Relaxed);
+        assert_eq!(out, bc4_blocks());
+        assert_eq!(
+            cache.counters.mismatches.load(Ordering::Relaxed),
+            mismatches + 1
+        );
+        assert!(cache.get(&key).is_none(), "a differing entry is dropped");
+        // A memory source is never looked up or kept.
+        let kept = cache.counters.kept.load(Ordering::Relaxed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        let mut r = request(
+            4 << 1 | MEMORY_SOURCE,
+            out.as_mut_ptr().cast(),
+            16,
+            file,
+            0,
+            88,
+        );
+        r.source = BC4_STREAM.as_ptr().cast();
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, bc4_blocks());
+        assert_eq!(cache.counters.kept.load(Ordering::Relaxed), kept);
     }
 
     #[test]

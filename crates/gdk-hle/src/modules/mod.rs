@@ -12,6 +12,10 @@ pub mod apu;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;
+// mac: the decode cache of `dstorage` (`MACBOX_DSTORAGE_MEMCACHE`); plain
+// std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod dscache;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;

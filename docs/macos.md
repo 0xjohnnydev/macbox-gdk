@@ -43,6 +43,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 |---|---|
 | `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
 | `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
+| `MACBOX_DSTORAGE_MEMCACHE=1` | Keep decoded BCPack DirectStorage results in memory and serve a repeated request (same file, range, sizes and options) from them instead of reading and decoding it again (default off). `MACBOX_DSTORAGE_MEMCACHE_MB` sets the budget (default `1024`, least recently used results go first); `MACBOX_DSTORAGE_MEMCACHE_CHECK=1` decodes every hit anyway and logs any difference |
 | `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
 | `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
 | `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |

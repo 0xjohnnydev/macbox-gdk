@@ -2111,6 +2111,25 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
     }
 }
 
+/// The converted shader can write a 2D depth UAV through an array resource.
+/// Bind slice zero as a one-layer array on request. Do not promote the depth
+/// plane of a combined depth/stencil texture, even when it also uses R16.
+fn depth_uav_kind(
+    dimension: u32,
+    fallback: u64,
+    console_format: u32,
+    plane: usize,
+    array_d16: bool,
+) -> u64 {
+    use crate::metal::texture::kind;
+    match dimension {
+        4 if array_d16 && plane == 0 && matches!(console_format, 53 | 55) => kind::TWO_ARRAY,
+        2 | 4 => kind::TWO,
+        3 | 5 => kind::TWO_ARRAY,
+        _ => fallback,
+    }
+}
+
 /// A texture entry for a shader-resource (or unordered-access) view of title
 /// texture `resource` with D3D12 view description `desc` (none: all of it
 /// in its own format): its Metal view's id. The texture is listed for the
@@ -2158,13 +2177,11 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
                 None => (0, 4, 0, 0, 1, 0),
             };
             let pt = twin.planes.get(plane)?;
-            let kind = match dimension {
-                2 => 2,
-                3 => 3,
-                4 => 2,
-                5 => 3,
-                _ => pt.kind,
-            };
+            static ARRAY_D16: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::env::var("MACBOX_METAL_D16_UAV_ARRAY").as_deref() == Ok("1")
+            });
+            let promote = *ARRAY_D16 && pt.depth_or_layers == 1 && pt.kind == crate::metal::texture::kind::TWO;
+            let kind = depth_uav_kind(dimension, pt.kind, t.console_format, plane, promote);
             let level = level.min(pt.mips.saturating_sub(1));
             let max_slices = pt.depth_or_layers.max(1);
             let slice = slice.min(max_slices.saturating_sub(1));
@@ -2831,6 +2848,117 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_slice_depth_array_selection_is_scoped_to_plain_d16() {
+        use crate::metal::texture::kind::{THREE, TWO, TWO_ARRAY};
+        for format in [53, 55, 56, 39, 19, 44, 118, 119, 120] {
+            for plane in [0, 1] {
+                let kind =
+                    |dimension, enabled| depth_uav_kind(dimension, THREE, format, plane, enabled);
+                assert_eq!(kind(4, false), TWO);
+                assert_eq!(
+                    kind(4, true),
+                    if matches!(format, 53 | 55) && plane == 0 {
+                        TWO_ARRAY
+                    } else {
+                        TWO
+                    }
+                );
+                for enabled in [false, true] {
+                    assert_eq!(kind(2, enabled), TWO);
+                    assert_eq!(kind(3, enabled), TWO_ARRAY);
+                    assert_eq!(kind(5, enabled), TWO_ARRAY);
+                    assert_eq!(kind(8, enabled), THREE);
+                }
+            }
+        }
+    }
+
+    /// Exercise the shader-visible descriptor, then read the same storage
+    /// back through the regular 2D depth copy. An explicit array descriptor
+    /// and a promoted single-slice descriptor must select the same view.
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn a_one_layer_depth_uav_writes_through_the_depth_twin() {
+        use crate::metal::{Stream, texture};
+        use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED a_one_layer_depth_uav_writes_through_the_depth_twin: no Metal bridge");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param {
+                kind: ParamKind::Constants { dwords: 4 },
+                register: 0,
+                space: 0,
+                visibility: Visibility::All,
+            }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/metal-depth-array.dxil"));
+        let container = with_root_signature(shader, &layout.serialize()).expect("container");
+        let pipeline = match m.compute_pipeline(&container) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED a_one_layer_depth_uav_writes_through_the_depth_twin: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+
+        let res = crate::resource::test_texture(128, 37, 55, 1);
+        let depth = texture::texture(res).expect("D16");
+        let plane = &depth.depth_twin().expect("depth twin").planes[0];
+        let descriptor = |dim| {
+            let mut desc = [0u32; 10];
+            desc[1] = dim;
+            if dim == 5 {
+                desc[4] = 1; // ArraySize for TEXTURE2DARRAY
+            }
+            texture_entry(res, Some(&desc), true, &mut SlotMeta::default()).expect("UAV")
+        };
+        let array = descriptor(5);
+        let single = descriptor(4);
+        let promoted = std::env::var("MACBOX_METAL_D16_UAV_ARRAY").as_deref() == Ok("1");
+        let view = plane.view((plane.format, texture::kind::TWO_ARRAY, 0, 1, 0, 1, 0)).expect("array view");
+        assert_eq!(array.view, view.resource_id);
+        assert_eq!(single.view, if promoted { array.view } else { plane.resource_id });
+
+        let heap = m.new_buffer(65536).expect("heap");
+        let out = m.new_buffer(65536).expect("readback");
+        // SAFETY: one entry in a new, aligned, CPU-visible buffer.
+        unsafe { write_entry(heap.cpu as *mut Entry, if promoted { single } else { array }) };
+        let errors = m.errors();
+        let mut s = Stream::default();
+        s.clear_uav(2, plane.handle, 0, 128 | (37 << 32), 1, [0xd9e7, 0, 0, 0]);
+        s.barrier();
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &[0; 16], [12, 4, 1]);
+        s.barrier();
+        assert!(depth.record_twin_sync(true, &mut s));
+        s.barrier();
+        s.download(depth.handle, 0, 0, [0; 3], [128, 37, 1], out.handle, 0, 256, 256 * 37);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: GPU finished, 37 rows at 256 bytes each fit in the readback.
+        let pixels = unsafe { std::slice::from_raw_parts(out.cpu as *const u16, 128 * 37) };
+        for (i, &got) in pixels.iter().enumerate() {
+            let (x, y) = (i % 128, i / 128);
+            let want = if (5..98).contains(&x) && (2..33).contains(&y) {
+                (1 + (x - 5) + 256 * (y - 2)) as u16
+            } else {
+                0xd9e7
+            };
+            assert_eq!(got, want, "at ({x}, {y})");
+        }
+        m.release(pipeline.handle);
+        m.release(heap.handle);
+        m.release(out.handle);
+        crate::object::release(res);
+    }
 
     #[cfg(macbox_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));

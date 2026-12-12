@@ -76,6 +76,9 @@ mod flights;
 // mac: `MACBOX_FLICKER_WATCH`; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod flicker;
+// mac: `MACBOX_TEX_FOLLOW_MIN`, uploads and write watches that follow a
+// texture's live views; its rules are plain functions, tested everywhere.
+mod follow_mip;
 // mac: `MACBOX_PLACED_AT_ONCE=read`; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod placed_read;

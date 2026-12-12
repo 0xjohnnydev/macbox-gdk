@@ -655,6 +655,7 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    staging.extend(crate::descriptor::metal::take_rebound(&mut uploads));
     staging.extend(crate::descriptor::metal::take_late(&mut uploads));
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);

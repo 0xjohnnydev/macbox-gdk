@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
@@ -1661,19 +1661,27 @@ pub(crate) fn take_late_writes() -> u64 {
     LATE_WRITES.swap(0, Ordering::Relaxed)
 }
 
-/// Whether entries wait to be recorded for the GPU ([`take_late`]).
+/// Whether late descriptors or rebound buffer copies need an upload.
 pub(crate) fn has_late() -> bool {
     !LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || (*REBIND_VIEWS && !REBOUND.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
 }
 
 /// Entries a submission writes: their slots take entries at once again
 /// when it is dropped, once the GPU ran it.
-pub(crate) struct Published(Vec<(Arc<MetalHeap>, u32, Option<Arc<crate::metal::texture::MetalTexture>>)>);
+pub(crate) struct Published {
+    slots: Vec<(Arc<MetalHeap>, u32, Option<Arc<crate::metal::texture::MetalTexture>>)>,
+    // A submission can still be writing the buffer after the wrap goes away.
+    _buffers: Vec<Arc<ShadowBuffer>>,
+}
 
 impl Drop for Published {
     fn drop(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        for (h, index, _) in &self.0 {
+        for (h, index, _) in &self.slots {
             written(&mut slots, Arc::as_ptr(h) as usize, *index, Some(h));
         }
     }
@@ -1731,7 +1739,7 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
             }
         }
     }
-    let published = Published(kept);
+    let published = Published { slots: kept, _buffers: Vec::new() };
     if last.is_empty() {
         return None;
     }
@@ -2411,10 +2419,87 @@ fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
 /// Shadow typed SRV buffers for formats Metal lacks natively (`RGB32` `dxgi=6/7/8`,
 /// widened 12->16 B/element to `RGBA32`) and for unaligned (`offset % 16 != 0`)
 /// typed SRVs. Keyed by `wrap_id` so [`wrap_gone`] releases them in O(1).
+#[derive(Clone)]
 struct ShadowTyped {
     view_handle: Handle,
-    buf_handle: Handle,
+    buffer: ShadowStorage,
     resource_id: u64,
+}
+
+#[derive(Clone)]
+enum ShadowStorage {
+    Fixed(Handle),
+    Rebound(Arc<ShadowBuffer>),
+}
+
+struct ShadowBuffer(Handle);
+
+impl Drop for ShadowBuffer {
+    fn drop(&mut self) {
+        crate::metal::memory::bury(self.0);
+    }
+}
+
+static REBIND_VIEWS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("MACBOX_METAL_REBIND_VIEWS").as_deref() == Ok("1"));
+
+struct Snapshot {
+    target: Arc<ShadowBuffer>,
+    bytes: Vec<u8>,
+}
+
+static REBOUND: LazyLock<Mutex<HashMap<Handle, Snapshot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl ShadowTyped {
+    fn rebind(&self, address: u64, src: usize, widen_w: Option<u32>) -> Result<u64, usize> {
+        if let ShadowStorage::Rebound(buffer) = &self.buffer {
+            // Snapshot on bind. The CPU may reuse this address before we
+            // submit, and the GPU may still be reading the previous version.
+            // R8/R16 tails are padded within the dedicated, rounded buffer.
+            let bytes = shadow_bytes(address, src, widen_w)?;
+            let update = Snapshot { target: buffer.clone(), bytes };
+            // Only the last bind before the next upload is visible.
+            let old = REBOUND.lock().unwrap_or_else(|e| e.into_inner()).insert(buffer.0, update);
+            drop(old);
+        }
+        Ok(self.resource_id)
+    }
+}
+
+/// Publish rebound SRVs in queue order. One shared upload covers the batch.
+/// Keep the latest snapshots for retry if staging cannot be allocated.
+pub(crate) fn take_rebound(stream: &mut crate::metal::Stream) -> Option<crate::metal::texture::Staging> {
+    if !*REBIND_VIEWS {
+        return None;
+    }
+    let pending = {
+        let mut work = REBOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if work.is_empty() {
+            return None;
+        }
+        std::mem::take(&mut *work)
+    };
+    let total = pending.values().map(|s| s.bytes.len()).sum();
+    let Some((buffer, at, mut staging)) = crate::metal::texture::stage(total) else {
+        let mut work = REBOUND.lock().unwrap_or_else(|e| e.into_inner());
+        for (handle, snapshot) in pending {
+            work.entry(handle).or_insert(snapshot);
+        }
+        return None;
+    };
+    let mut keep = Vec::with_capacity(pending.len());
+    let mut offset = 0;
+    for (handle, snapshot) in pending {
+        let bytes = snapshot.bytes.len();
+        // SAFETY: the staging allocation covers the sum of all padded copies.
+        unsafe { std::ptr::copy_nonoverlapping(snapshot.bytes.as_ptr(), at.add(offset), bytes) };
+        stream.copy((buffer, offset as u64), (handle, 0), bytes as u64);
+        offset += bytes;
+        keep.push(snapshot.target);
+    }
+    staging.keep(Published { slots: Vec::new(), _buffers: keep });
+    Some(staging)
 }
 
 type ShadowKey = (u64, u64, u32);
@@ -2422,30 +2507,28 @@ type ShadowMap = HashMap<u64, HashMap<ShadowKey, ShadowTyped>>;
 static SHADOW_TYPED: RwLock<Option<ShadowMap>> = RwLock::new(None);
 static SHADOW_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Copies (or widens 12->16 B/element when `widen_w` is `Some`) `src_bytes`
-/// from title memory `address` into shared Metal buffer memory `dst_cpu`.
-fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Option<u32>, tmp: &mut Vec<u8>) -> bool {
-    tmp.resize(src_bytes, 0);
-    if !crate::host::read_into(address as *const u8, &mut tmp[..src_bytes]) {
-        return false;
+/// One CPU snapshot for both the first fill and subsequent uploads. Copy
+/// backwards to expand RGB into RGBA in place. Keep buffer copies word aligned.
+fn shadow_bytes(address: u64, src: usize, widen_w: Option<u32>) -> Result<Vec<u8>, usize> {
+    let len = if widen_w.is_some() {
+        if !src.is_multiple_of(12) {
+            return Err(0);
+        }
+        (src / 12) * 16
+    } else {
+        src
+    };
+    let mut bytes = vec![0; len.next_multiple_of(4)];
+    if !crate::host::read_into(address as *const u8, &mut bytes[..src]) {
+        return Err(3);
     }
     if let Some(w) = widen_w {
-        let count = src_bytes / 12;
-        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `count * 16` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u32, count * 4) };
-        for i in 0..count {
-            let s = i * 12;
-            dst[i * 4] = u32::from_le_bytes(tmp[s..s + 4].try_into().unwrap());
-            dst[i * 4 + 1] = u32::from_le_bytes(tmp[s + 4..s + 8].try_into().unwrap());
-            dst[i * 4 + 2] = u32::from_le_bytes(tmp[s + 8..s + 12].try_into().unwrap());
-            dst[i * 4 + 3] = w;
+        for i in (0..src / 12).rev() {
+            bytes.copy_within(i * 12..i * 12 + 12, i * 16);
+            bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&w.to_le_bytes());
         }
-    } else {
-        // SAFETY: `dst_cpu` is a live Metal shared buffer of at least `src_bytes` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u8, src_bytes) };
-        dst.copy_from_slice(&tmp[..src_bytes]);
     }
-    true
+    Ok(bytes)
 }
 
 fn shadow_typed_view(
@@ -2460,43 +2543,52 @@ fn shadow_typed_view(
 ) -> Result<u64, usize> {
     const MAX_SHADOW_BYTES: u64 = 16 << 20;
     let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(0usize)?;
-    if src_bytes == 0 || dst_bytes == 0 || dst_bytes > MAX_SHADOW_BYTES {
+    if src_bytes == 0 || src_bytes > dst_bytes || dst_bytes > MAX_SHADOW_BYTES {
         return Err(0);
     }
     let key = (address, src_bytes, dxgi);
-    if let Some(id) = SHADOW_TYPED
+    let cached = SHADOW_TYPED
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(&wrap_id))
         .and_then(|w| w.get(&key))
-        .map(|s| s.resource_id)
-    {
-        return Ok(id);
+        .cloned();
+    if let Some(view) = cached {
+        return view.rebind(address, src_bytes as usize, widen_w);
     }
     let m = crate::metal::metal().ok_or(4usize)?;
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
     let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
+    let bytes = shadow_bytes(address, src_bytes as usize, widen_w)?;
+    if bytes.len() != (dst_bytes as usize).next_multiple_of(4) {
+        return Err(0);
+    }
     let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
-    let mut tmp = Vec::new();
-    let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
+    // SAFETY: this fresh CPU-visible buffer covers all the padded bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cpu as *mut u8, bytes.len()) };
     let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
         crate::metal::memory::bury(buf.handle);
         return Err(4);
     };
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
-    if let Some(existing) = entry.get(&key) {
+    if let Some(existing) = entry.get(&key).cloned() {
+        drop(guard);
         crate::metal::memory::bury_view(v.handle);
         crate::metal::memory::bury(buf.handle);
-        return Ok(existing.resource_id);
+        return existing.rebind(address, src_bytes as usize, widen_w);
     }
     let id = v.resource_id;
     entry.insert(
         key,
         ShadowTyped {
             view_handle: v.handle,
-            buf_handle: buf.handle,
+            buffer: if *REBIND_VIEWS {
+                ShadowStorage::Rebound(Arc::new(ShadowBuffer(buf.handle)))
+            } else {
+                ShadowStorage::Fixed(buf.handle)
+            },
             resource_id: id,
         },
     );
@@ -2657,7 +2749,10 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
         SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
         for s in removed.into_values() {
             views.push(s.view_handle);
-            views.push(s.buf_handle);
+            // Rebound storage retires after its last queued or submitted copy.
+            if let ShadowStorage::Fixed(handle) = s.buffer {
+                views.push(handle);
+            }
         }
     }
     views
@@ -2905,6 +3000,72 @@ mod tests {
                 assert!((floats[k * 4 + j] - w).abs() < 1e-3, "texel {k} channel {j}: {} for {w}", floats[k * 4 + j]);
             }
             assert_eq!(words[k], 3 * k as u32 + 1, "element {k} written in its format");
+        }
+        // A widened RGB32 SRV and unaligned RGBA8, R8 and R16 SRVs.
+        // The last two have odd lengths to exercise padding between copies.
+        let check = |slot: Entry, format: u32, value: u8| {
+            // SAFETY: the previous dispatch finished and heap slot 1 is idle.
+            unsafe { write_entry((heap as *mut Entry).add(1), slot) };
+            let mut stream = crate::metal::Stream::default();
+            stream.dispatch(pipeline.handle, pipeline.threads, (heap_wrap.handle, 0), &arguments, [1, 1, 1]);
+            let serial = m.submit(&mut stream).expect("submit typed read");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0);
+            // SAFETY: the shader wrote 16 float4s and the GPU finished.
+            let read = unsafe { std::slice::from_raw_parts(out as *const [f32; 4], 16) };
+            let scale = if format == 6 { 1.0 } else { 255.0 };
+            let red = f32::from(value) / scale;
+            for (i, texel) in read.iter().enumerate() {
+                assert!((texel[0] - red).abs() < 1e-3, "format {format}, texel {i}: {} for {red}", texel[0]);
+                if matches!(format, 6 | 28) {
+                    assert!((texel[2] - (i + 1) as f32 / scale).abs() < 1e-3);
+                    assert_eq!(texel[3], 1.0);
+                }
+            }
+        };
+        let mut rebound = Vec::new();
+        for (format, stride) in [(6, 12), (28, 4), (61, 1), (56, 2)] {
+            let mut desc = srv;
+            (desc[0], desc[4], desc[6]) = (format, 1, 17);
+            let fill = |value: u8| {
+                // SAFETY: the 17 elements after element 0 fit in the allocation.
+                unsafe {
+                    for i in 1..=17u64 {
+                        let p = data + i * stride;
+                        match format {
+                            6 => (p as *mut [f32; 3]).write([f32::from(value), 0.0, i as f32]),
+                            28 => (p as *mut [u8; 4]).write([value, 0, i as u8, 255]),
+                            61 => (p as *mut u8).write(value),
+                            _ => (p as *mut u16).write(u16::from(value) * 257),
+                        }
+                    }
+                }
+            };
+            let bind = || buffer_view(data, 1 << 16, Some(&desc), false, &mut SlotMeta::default());
+            fill(11);
+            let first = bind();
+            if *REBIND_VIEWS {
+                fill(23);
+                assert_eq!(bind().view, first.view);
+                fill(37);
+                assert_eq!(bind().view, first.view);
+                fill(49); // A later CPU write must not change the snapshot.
+                rebound.push((format, first));
+            }
+            check(first, format, 11);
+        }
+        // The source of every queued version is now overwritten. A single
+        // upload must publish the last bind of each view and skip repeats.
+        if *REBIND_VIEWS {
+            assert!(has_late());
+            let mut stream = crate::metal::Stream::default();
+            let staging = take_rebound(&mut stream).expect("rebound copies");
+            let serial = m.submit(&mut stream).expect("submit copies");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            drop(staging);
+            for (format, slot) in rebound {
+                check(slot, format, 37);
+            }
         }
         for at in [data, uav, out] {
             pages::buffer_released(at, 1 << 16);

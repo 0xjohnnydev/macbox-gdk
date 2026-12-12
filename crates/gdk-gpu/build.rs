@@ -36,6 +36,7 @@ fn main() {
         ("src/metal/binding-test.hlsl", "metal-binding.dxil"),
         ("src/metal/pages-test.hlsl", "metal-pages.dxil"),
         ("src/metal/typed-test.hlsl", "metal-typed.dxil"),
+        ("src/metal/depth-array-test.hlsl", "metal-depth-array.dxil"),
         ("src/metal/kind-test.hlsl", "metal-kind.dxil"),
         ("src/metal/oob-write-test.hlsl", "metal-oob-write.dxil"),
         ("src/metal/bounds-test.hlsl", "metal-bounds.dxil"),

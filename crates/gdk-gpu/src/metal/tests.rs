@@ -116,6 +116,111 @@ fn the_completion_word_moves_with_no_wait() {
     m.release(w.handle);
 }
 
+/// `MACBOX_METAL_RES_DEFER`: with it, wraps made and released while a
+/// commit holds the residency lock do not wait for it; their changes are
+/// queued and reach the sets, in order, before the next submission's
+/// commit. Off, they wait for the lock as before. The test sets the
+/// switch through the probe entry and puts it back.
+#[test]
+fn residency_changes_queue_behind_a_commit_with_res_defer() {
+    let Some(m) = bridge("residency_changes_queue_behind_a_commit_with_res_defer") else {
+        return;
+    };
+    let was = m.res_probe(0, 0, false).defer != 0;
+    for defer in [true, false] {
+        let set = m.res_probe(3, 0, defer);
+        assert_eq!(set.defer != 0, defer, "the switch was not set: {set:?}");
+        res_defer_case(m, defer);
+    }
+    m.res_probe(3, 0, was);
+}
+
+/// One pass of the residency queue test, with the switch `defer`.
+fn res_defer_case(m: &Metal, defer: bool) {
+    let [one, two, three] = [(); 3].map(|()| Memory::new(1 << 16));
+    // A commit takes in the removals earlier tests left uncommitted; one
+    // with an addition of ours first, so the counts below move only by ours.
+    let anchor = m.wrap(three.at, three.len).expect("wrap");
+    let mut s = Stream::default();
+    s.fill(anchor.handle, 0, 4096, 1);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    let before = m.res_probe(1, 0, false);
+    assert_eq!(before.queued, 0, "{before:?}");
+    // A commit in flight: the residency lock is held for 400 ms.
+    m.res_probe(2, 400, false);
+    let start = Instant::now();
+    let gone = m.wrap(one.at, one.len).expect("wrap");
+    m.release(gone.handle);
+    let kept = m.wrap(two.at, two.len).expect("wrap");
+    let took = start.elapsed();
+    let during = m.res_probe(0, 0, false);
+    let queued = during.deferred - before.deferred;
+    if defer {
+        assert!(
+            took < Duration::from_millis(200),
+            "the changes waited {took:?} for the lock"
+        );
+        assert_eq!((during.queued, queued), (3, 3), "{during:?}");
+        // Once the lock is free the queue is still there: only a holder
+        // about to commit applies it.
+        let held = m.res_probe(1, 0, false);
+        assert_eq!(held.queued, 3, "{held:?}");
+        assert_eq!(
+            (held.main_count, held.churn_count),
+            (before.main_count, before.churn_count),
+            "{held:?}"
+        );
+    } else {
+        assert!(
+            took >= Duration::from_millis(300),
+            "the first wrap did not wait for the lock ({took:?})"
+        );
+        assert_eq!((during.queued, queued), (0, 0), "{during:?}");
+    }
+    let mut s = Stream::default();
+    s.fill(kept.handle, 0, 4096, 0x5a);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(
+        m.wait(serial, Duration::from_secs(5)) >= serial,
+        "the GPU did not finish"
+    );
+    assert_eq!(m.errors(), 0);
+    assert!(
+        two.bytes()[..4096].iter().all(|&x| x == 0x5a),
+        "the fill did not land"
+    );
+    // Added, removed, added: one more wrap in the wraps' set, none queued.
+    let after = m.res_probe(1, 0, false);
+    assert_eq!(after.queued, 0, "{after:?}");
+    assert_eq!(
+        (after.main_count, after.churn_count),
+        (before.main_count, before.churn_count + 1),
+        "{after:?}"
+    );
+    if defer {
+        // A change made directly applies the queue first: an add queued
+        // behind a commit, then the removal made once the lock is free,
+        // leave nothing in the set.
+        m.res_probe(2, 100, false);
+        let late = m.wrap(one.at, one.len).expect("wrap");
+        assert_eq!(m.res_probe(1, 0, false).queued, 1);
+        m.release(late.handle);
+        assert_eq!(m.res_probe(0, 0, false).queued, 0);
+        let mut s = Stream::default();
+        s.fill(kept.handle, 0, 4096, 0x5b);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        let last = m.res_probe(1, 0, false);
+        assert_eq!(
+            last.churn_count, after.churn_count,
+            "the queued add outlived its removal: {last:?}"
+        );
+    }
+    m.release(kept.handle);
+    m.release(anchor.handle);
+}
+
 /// binding-test.hlsl: MacBox's host binding contract (user data at b0,
 /// root views in space 1, the space-2 tables, a static sampler, both heaps
 /// directly indexed), compiled by the build script's DXC.

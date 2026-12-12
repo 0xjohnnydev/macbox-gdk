@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 #[cfg(all(test, macbox_dxc_metal))]
 use bridge::ArchiveStatsArgs;
 #[cfg(test)]
-use bridge::RegionArgs;
+use bridge::{RegionArgs, ResProbeArgs};
 use bridge::{
     Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
     WrapArgs,
@@ -401,6 +401,21 @@ impl Metal {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::ArchiveStats, &mut a) };
+        a
+    }
+
+    /// The residency queue's state (`MACBOX_METAL_RES_DEFER`); see
+    /// [`ResProbeArgs`] for `op`, `ms` and `defer`.
+    #[cfg(test)]
+    pub(crate) fn res_probe(&self, op: u64, ms: u64, defer: bool) -> ResProbeArgs {
+        let mut a = ResProbeArgs {
+            op,
+            ms,
+            defer: u64::from(defer),
+            ..Default::default()
+        };
+        // SAFETY: `nop` reads and writes this struct when one is passed.
+        unsafe { self.bridge.call(Call::Nop, &mut a) };
         a
     }
 

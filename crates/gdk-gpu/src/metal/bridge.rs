@@ -328,6 +328,26 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) rename_failures: u64,
 }
 
+/// The residency queue (`MACBOX_METAL_RES_DEFER`), read in tests by
+/// passing this to [`Call::Nop`] (`res_probe` in the library): `op` 0
+/// reads the switch and the queue; 1 also both sets' allocation counts,
+/// without applying the queue; 2 first has a library thread hold the
+/// residency lock for `ms`, as a commit in flight does; 3 first sets the
+/// switch to `defer`, only while nothing is queued.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ResProbeArgs {
+    pub(crate) op: u64,
+    pub(crate) ms: u64,
+    pub(crate) defer: u64,
+    /// Changes queued now, and queued since the start.
+    pub(crate) queued: u64,
+    pub(crate) deferred: u64,
+    pub(crate) main_count: u64,
+    pub(crate) churn_count: u64,
+}
+
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default)]

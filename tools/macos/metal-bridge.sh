@@ -58,6 +58,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -95,10 +96,142 @@ static id<MTLResidencySet> residency_churn;
 static int churn_added;
 static u64 churn_removed;
 static const char churn_key;
+// MACBOX_METAL_RES_DEFER=1: an add or remove that finds `residency_lock`
+// taken (a commit in flight) queues its change here instead of waiting
+// behind the commit; whoever takes the lock next applies the queue first,
+// in order, so every change reaches its set before the next commit, and so
+// before any command buffer committed after it. The sets' methods are not
+// thread-safe: only the lock holder touches them. Off: every change waits
+// for the lock, as before.
+static int res_defer;
+struct res_op { void *obj; int churn, add; };
+static struct res_op *res_ops;
+static size_t res_ops_n, res_ops_cap;
+static os_unfair_lock res_ops_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic size_t res_ops_pending;
+static _Atomic u64 res_deferred_total;
+// Removed allocations whose queue reference may be the last: released by
+// `res_grave_flush` after the locks are let go, not inside a commit.
+static void **res_grave;
+static size_t res_grave_n, res_grave_cap;
+static _Atomic size_t res_grave_count;
+static void res_apply_locked(id<MTLAllocation> allocation, int churn, int add)
+{
+    if (add) {
+        if (churn) {
+            [residency_churn addAllocation:allocation];
+            churn_added = 1;
+        } else {
+            [residency addAllocation:allocation];
+            residency_added = 1;
+        }
+    } else if (churn) {
+        [residency_churn removeAllocation:allocation];
+        churn_removed++;
+    } else {
+        [residency removeAllocation:allocation];
+        residency_removed++;
+    }
+}
+// Applies the queued changes, oldest first (under `residency_lock`).
+static void res_drain_locked(void)
+{
+    if (!res_defer || !atomic_load_explicit(&res_ops_pending, memory_order_acquire)) return;
+    os_unfair_lock_lock(&res_ops_lock);
+    struct res_op *ops = res_ops;
+    size_t n = res_ops_n;
+    res_ops = NULL;
+    res_ops_n = res_ops_cap = 0;
+    atomic_store_explicit(&res_ops_pending, 0, memory_order_release);
+    os_unfair_lock_unlock(&res_ops_lock);
+    size_t keep = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ops[i].add) {
+            id<MTLAllocation> allocation = (__bridge_transfer id<MTLAllocation>)ops[i].obj;
+            res_apply_locked(allocation, ops[i].churn, 1);
+        } else {
+            res_apply_locked((__bridge id<MTLAllocation>)ops[i].obj, ops[i].churn, 0);
+            ops[keep++].obj = ops[i].obj;
+        }
+    }
+    if (keep) {
+        os_unfair_lock_lock(&res_ops_lock);
+        if (res_grave_n + keep > res_grave_cap) {
+            size_t cap = res_grave_cap ? res_grave_cap : 256;
+            while (cap < res_grave_n + keep) cap *= 2;
+            void **grown = realloc(res_grave, cap * sizeof(*grown));
+            if (grown) {
+                res_grave = grown;
+                res_grave_cap = cap;
+            }
+        }
+        if (res_grave_n + keep <= res_grave_cap) {
+            for (size_t i = 0; i < keep; i++) res_grave[res_grave_n++] = ops[i].obj;
+            atomic_store_explicit(&res_grave_count, res_grave_n, memory_order_relaxed);
+            keep = 0;
+        }
+        os_unfair_lock_unlock(&res_ops_lock);
+        // No room to put them off: released here.
+        for (size_t i = 0; i < keep; i++) (void)(__bridge_transfer id)ops[i].obj;
+    }
+    free(ops);
+}
+// Releases the drained removals (called with no bridge lock held).
+static void res_grave_flush(void)
+{
+    if (!res_defer || !atomic_load_explicit(&res_grave_count, memory_order_relaxed)) return;
+    os_unfair_lock_lock(&res_ops_lock);
+    void **grave = res_grave;
+    size_t n = res_grave_n;
+    res_grave = NULL;
+    res_grave_n = res_grave_cap = 0;
+    atomic_store_explicit(&res_grave_count, 0, memory_order_relaxed);
+    os_unfair_lock_unlock(&res_ops_lock);
+    for (size_t i = 0; i < n; i++) (void)(__bridge_transfer id)grave[i];
+    free(grave);
+}
+// Queues a change (the queue holds a reference until it is applied); 0 if
+// the queue could not grow (the caller then waits for the lock).
+static int res_enqueue(id<MTLAllocation> allocation, int churn, int add)
+{
+    os_unfair_lock_lock(&res_ops_lock);
+    if (res_ops_n == res_ops_cap) {
+        size_t cap = res_ops_cap ? res_ops_cap * 2 : 1024;
+        struct res_op *grown = realloc(res_ops, cap * sizeof(*grown));
+        if (!grown) {
+            os_unfair_lock_unlock(&res_ops_lock);
+            return 0;
+        }
+        res_ops = grown;
+        res_ops_cap = cap;
+    }
+    res_ops[res_ops_n++] = (struct res_op){ (__bridge_retained void *)allocation, churn, add };
+    atomic_fetch_add_explicit(&res_ops_pending, 1, memory_order_release);
+    os_unfair_lock_unlock(&res_ops_lock);
+    atomic_fetch_add_explicit(&res_deferred_total, 1, memory_order_relaxed);
+    return 1;
+}
+// RES_DEFER's add or remove: at once if the lock is free, else queued.
+static void res_change_deferred(id<MTLAllocation> allocation, int churn, int add)
+{
+    if (os_unfair_lock_trylock(&residency_lock)) {
+        res_drain_locked();
+        res_apply_locked(allocation, churn, add);
+        os_unfair_lock_unlock(&residency_lock);
+    } else if (!res_enqueue(allocation, churn, add)) {
+        os_unfair_lock_lock(&residency_lock);
+        res_drain_locked();
+        res_apply_locked(allocation, churn, add);
+        os_unfair_lock_unlock(&residency_lock);
+    }
+    // Callers may hold buf_heap_lock, tex_heap_lock or submit_lock: drained
+    // removals are released later (res_grave_flush), not here.
+}
 // Commits each set with additions, or with at least `removed_min` (> 0) removals.
 static int commit_residency_locked(u64 removed_min)
 {
     int n = 0;
+    res_drain_locked();
     if (residency_added || (removed_min && residency_removed >= removed_min)) {
         [residency commit];
         residency_added = 0;
@@ -115,6 +248,10 @@ static int commit_residency_locked(u64 removed_min)
 }
 static void leave_residency(id<MTLAllocation> allocation)
 {
+    if (res_defer) {
+        res_change_deferred(allocation, objc_getAssociatedObject(allocation, &churn_key) != nil, 0);
+        return;
+    }
     os_unfair_lock_lock(&residency_lock);
     if (objc_getAssociatedObject(allocation, &churn_key)) {
         [residency_churn removeAllocation:allocation];
@@ -606,6 +743,7 @@ static void stats_maybe_report_locked(void)
     if (dt_ns < 5000000000ull || !gstats.frames) return;
     double f = (double)gstats.frames;
     os_unfair_lock_lock(&residency_lock);
+    res_drain_locked();
     u64 res_allocs = residency.allocationCount + residency_churn.allocationCount;
     u64 res_bytes = residency.allocatedSize + residency_churn.allocatedSize;
     os_unfair_lock_unlock(&residency_lock);
@@ -795,6 +933,12 @@ static void say_memory(const char *when)
 
 static void make_resident_in(id<MTLAllocation> allocation, int churn)
 {
+    if (res_defer) {
+        // Marked before the change can be queued: a later remove picks the set by it.
+        if (churn) objc_setAssociatedObject(allocation, &churn_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        res_change_deferred(allocation, churn, 1);
+        return;
+    }
     os_unfair_lock_lock(&residency_lock);
     if (churn) {
         [residency_churn addAllocation:allocation];
@@ -856,6 +1000,10 @@ static NTSTATUS init(void *p)
                     [queue addResidencySet:residency_churn];
                 }
             }
+            const char *defer = getenv("MACBOX_METAL_RES_DEFER");
+            res_defer = defer && strcmp(defer, "1") == 0;
+            if (res_defer)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_RES_DEFER=1: residency changes that find a commit in flight are queued\n");
             init_cache(a->cache);
             os_health_init();
             mfx_fg_init();
@@ -877,10 +1025,55 @@ static NTSTATUS init(void *p)
     return 0;
 }
 
-// 1: nothing; the cost of a call.
+// The residency queue (MACBOX_METAL_RES_DEFER) for tests, through `nop`.
+// `op` 0: the switch, the changes queued now and queued in all; 1: also
+// both sets' allocation counts, read under `residency_lock` without
+// applying the queue; 2: a thread of ours holds `residency_lock` for `ms`
+// (as a commit in flight does), returning once it is held; 3: sets the
+// switch to `defer`, only while nothing is queued or waiting for release.
+struct res_probe_args { u64 op, ms, defer, queued, deferred, main_count, churn_count; };
+static _Atomic int res_probe_held;
+static void *res_probe_hold(void *ms)
+{
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    os_unfair_lock_lock(&residency_lock);
+    atomic_store(&res_probe_held, 1);
+    usleep((useconds_t)((uintptr_t)ms * 1000));
+    os_unfair_lock_unlock(&residency_lock);
+    return NULL;
+}
+static void res_probe(struct res_probe_args *a)
+{
+    if (a->op == 2) {
+        pthread_t th;
+        atomic_store(&res_probe_held, 0);
+        if (pthread_create(&th, NULL, res_probe_hold, (void *)(uintptr_t)a->ms) != 0) return;
+        pthread_detach(th);
+        while (!atomic_load(&res_probe_held)) usleep(100);
+    }
+    if (a->op == 3) {
+        os_unfair_lock_lock(&residency_lock);
+        if (!atomic_load(&res_ops_pending) && !atomic_load(&res_grave_count)) res_defer = a->defer != 0;
+        os_unfair_lock_unlock(&residency_lock);
+    }
+    a->defer = (u64)res_defer;
+    a->queued = atomic_load(&res_ops_pending);
+    a->deferred = atomic_load(&res_deferred_total);
+    if (a->op == 1) {
+        os_unfair_lock_lock(&residency_lock);
+        a->main_count = residency.allocationCount;
+        a->churn_count = residency_churn.allocationCount;
+        os_unfair_lock_unlock(&residency_lock);
+    }
+}
+
+// 1: nothing; the cost of a call. Tests pass a `res_probe_args` instead of
+// nothing (see `res_probe`).
 static NTSTATUS nop(void *p)
 {
-    (void)p;
+    if (p) res_probe(p);
     return 0;
 }
 
@@ -1900,6 +2093,7 @@ static NTSTATUS present(void *p)
         os_unfair_lock_unlock(&residency_lock);
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
+        res_grave_flush();
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
@@ -2035,6 +2229,9 @@ static NTSTATUS release_handle(void *p)
                 prune_empty_tex_heaps();
         }
     }
+    // RES_DEFER: no bridge lock is held here; this also bounds the drained
+    // removals between submits and presents.
+    res_grave_flush();
     return 0;
 }
 
@@ -5429,6 +5626,7 @@ static NTSTATUS submit(void *p)
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
+            res_grave_flush();
             return 0;
         }
         os_unfair_lock_lock(&residency_lock);
@@ -5600,6 +5798,7 @@ static NTSTATUS submit(void *p)
         attach_residency(commands);
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
+        res_grave_flush();
         a->serial = serial;
         a->ok = 1;
     }

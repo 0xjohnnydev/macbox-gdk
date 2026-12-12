@@ -13,8 +13,9 @@
 //! GPU address and length) and the null pair after them, and has a table
 //! ([`Table`]) naming them. Which wrap holds each page changes as wraps
 //! come and go ([`added`], [`unmap`], under the wraps' lock), and every
-//! table is written in place then: a page's entry changes only where memory
-//! was committed or released, which no GPU work in flight reads.
+//! table is written in place then. GPU work in flight can read an entry as
+//! it changes (a page named when draws first use it, or passed to a wrap
+//! that holds more of it), so each entry is written in one 8-byte store.
 //!
 //! A page is named only where a title buffer draws and dispatches use
 //! covers it (one with a view in a heap, a root view, a root address read
@@ -151,8 +152,18 @@ impl Table {
     /// address `va`, or nothing.
     fn name(&self, entry: usize, owner: Option<(u32, u64)>) {
         let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
-        self.set(LEVEL1 + 2 * entry, index);
-        self.set(LEVEL1 + 2 * entry + 1, low);
+        let packed = u64::from(index) | (u64::from(low) << 32);
+        debug_assert!(LEVEL1 + 2 * entry + 1 < TABLE_DWORDS);
+        // SAFETY: `dwords.at` is 64 KiB-aligned via `VirtualAlloc`, `LEVEL1` (4096) is even,
+        // so `LEVEL1 + 2 * entry` is always 8-byte aligned and inside `TABLE_DWORDS`.
+        unsafe {
+            (&*self
+                .dwords
+                .at
+                .cast::<AtomicU64>()
+                .add(LEVEL1 / 2 + entry))
+                .store(packed, Ordering::Release);
+        }
     }
 
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
@@ -683,6 +694,66 @@ mod tests {
         assert_eq!(pages(0x3_0000, 0x1_0000).collect::<Vec<_>>(), [(3, 0x1_0000)]);
         assert_eq!(pages(TOP, 0x1_0000).count(), 0, "at or above 2^40: block 0");
         assert_eq!(pages(0x5_0000, 0).count(), 0);
+    }
+
+    /// An entry switched between two wraps on one thread, read whole on
+    /// another (an 8-byte load, as a shader reads both dwords at once): every
+    /// read is one wrap's entry, never one's pair index with the other's low
+    /// dword.
+    #[test]
+    fn a_changing_entry_is_never_read_half_written() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        const NAME: &str = "a_changing_entry_is_never_read_half_written";
+        // Level 1 and the first entries are enough: `name` writes nothing else.
+        let Some(dwords) = Ours::new(1 << 16) else {
+            println!("SKIPPED {NAME}: no Metal bridge");
+            return;
+        };
+        let t = Arc::new(Table {
+            dwords,
+            entries: std::ptr::null_mut(),
+            first: 0x100,
+        });
+        let entry = 3;
+        let (a, b) = ((5, 0x12_3456_0000u64), (9, 0x34_abcd_0000u64));
+        let word = |(id, va): (u32, u64)| u64::from(0x100 + 2 * id) | u64::from(va as u32) << 32;
+        let (word_a, word_b) = (word(a), word(b));
+        t.name(entry, Some(a));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (t, stop) = (t.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    t.name(entry, Some(b));
+                    t.name(entry, Some(a));
+                }
+            })
+        };
+        // SAFETY: the entry's two dwords, 8-byte aligned in the table.
+        let at = unsafe { &*t.dwords.at.cast::<AtomicU64>().add(LEVEL1 / 2 + entry) };
+        let (mut seen_a, mut seen_b, mut torn) = (0u64, 0u64, Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (seen_a < 1_000_000 || seen_b < 1_000_000) && Instant::now() < deadline {
+            for _ in 0..10_000 {
+                match at.load(Ordering::Acquire) {
+                    w if w == word_a => seen_a += 1,
+                    w if w == word_b => seen_b += 1,
+                    w if torn.len() < 8 => torn.push(w),
+                    _ => {}
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(
+            torn.is_empty(),
+            "half-written entries: {torn:x?} (whole: {word_a:x}, {word_b:x})"
+        );
+        assert!(
+            seen_a > 0 && seen_b > 0,
+            "the reader saw {seen_a} and {seen_b} of the entries"
+        );
     }
 
     #[test]

@@ -73,6 +73,19 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+#[test]
+fn exit_drain_finishes_a_queued_fill() {
+    let Some(m) = bridge("exit_drain_finishes_a_queued_fill") else { return };
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut s = Stream::default();
+    s.fill(w.handle, 0, memory.len as u64, 0xab);
+    queue::enqueue_test_upload(s);
+    assert!(queue::drain_metal_on_exit());
+    assert!(memory.bytes().iter().all(|&b| b == 0xab));
+    m.release(w.handle);
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile

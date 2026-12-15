@@ -124,6 +124,7 @@ enum SubmitJob {
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
+    Drain(std::sync::mpsc::Sender<bool>),
 }
 
 /// Lock-free submission token tracking so deferred unmaps (`memory::unwrap_deferred`)
@@ -723,15 +724,56 @@ pub(crate) fn hold(queue: usize, segment: Arc<Segment>) {
     pump(&mut s);
 }
 
+#[cfg(test)]
+pub(super) fn enqueue_test_upload(stream: super::Stream) {
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging: Vec::new() });
+}
+
 /// Tests: whether `queue` holds work.
 #[cfg(test)]
 pub(crate) fn holds(queue: usize) -> bool {
     state().held.holds_work(queue)
 }
 
+static STARTED: OnceLock<()> = OnceLock::new();
+
+/// Best effort before the title process exits. Only work already handed to
+/// the submit worker can drain: held segments may need a title-side write
+/// that will never come. Never start the backend just to shut it down.
+/// Returns false if the marker failed or the wait timed out.
+pub fn drain_metal_on_exit() -> bool {
+    let done = STARTED.get().is_none() || drain(&SUBMIT, &SUBMIT_CV, EXIT_TIMEOUT);
+    if !done {
+        tracing::warn!("Metal queue did not drain before title exit");
+    }
+    done
+}
+
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn drain(queue: &Mutex<VecDeque<SubmitJob>>, ready: &Condvar, timeout: Duration) -> bool {
+    // The worker can itself be blocked in Metal, even before it commits
+    // the marker. Bound the caller's wait independently of the GPU wait.
+    let start = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    loop {
+        match queue.try_lock() {
+            Ok(mut q) => {
+                q.push_back(SubmitJob::Drain(tx));
+                ready.notify_one();
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+    rx.recv_timeout(timeout.saturating_sub(start.elapsed())).unwrap_or(false)
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
-    static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
@@ -909,6 +951,17 @@ fn workers() {
                         *pending = pending.saturating_sub(1);
                         PRESENT_CV.notify_all();
                     }
+                    SubmitJob::Drain(reply) => {
+                        // Presents have no submission token. Put a marker on
+                        // the same FIFO after them, also covering a synchronous
+                        // refit already inside present() on the title thread.
+                        let marker = {
+                            let _present = m.presenting.lock().unwrap_or_else(|e| e.into_inner());
+                            m.submit_words(&[])
+                        };
+                        let done = marker.is_ok_and(|serial| m.wait(serial, EXIT_TIMEOUT) >= serial);
+                        let _ = reply.send(done);
+                    }
                     SubmitJob::Sync(pair) => {
                         let (lock, cv) = &*pair;
                         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -972,6 +1025,16 @@ fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_drain_times_out_even_if_the_worker_never_runs() {
+        let q = Mutex::new(VecDeque::new());
+        assert!(!drain(&q, &Condvar::new(), Duration::ZERO));
+        let mut locked = q.lock().unwrap();
+        let Some(SubmitJob::Drain(reply)) = locked.pop_front() else { panic!("no marker") };
+        assert!(reply.send(true).is_err());
+        assert!(!drain(&q, &Condvar::new(), Duration::ZERO));
+    }
 
     #[test]
     fn empty_segment_carries_barrier_to_next_non_empty_segment() {

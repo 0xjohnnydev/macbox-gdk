@@ -93,6 +93,8 @@ mod list_bench;
 mod memory;
 #[cfg(windows)]
 pub(crate) mod metal;
+#[cfg(windows)]
+pub use metal::queue::drain_metal_on_exit;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

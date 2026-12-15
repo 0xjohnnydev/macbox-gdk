@@ -277,6 +277,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    gdk_gpu::drain_metal_on_exit();
     println!("title exited with {code}");
     Ok(code)
 }

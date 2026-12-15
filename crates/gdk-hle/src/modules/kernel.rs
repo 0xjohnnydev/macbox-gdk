@@ -243,6 +243,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
     recorder_ending();
+    #[cfg(windows)]
+    gdk_gpu::drain_metal_on_exit();
     host::exit(code)
 }
 
@@ -301,6 +303,8 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
         recorder_ending();
+        #[cfg(windows)]
+        gdk_gpu::drain_metal_on_exit();
     }
     host::terminate_process(process, code)
 }

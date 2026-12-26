@@ -907,15 +907,7 @@ impl Recording {
             match param.kind {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
-                    let n = dwords as usize;
-                    let mut values_stack = [0u32; 64];
-                    let mut values_heap = Vec::new();
-                    let values: &mut [u32] = if n <= values_stack.len() {
-                        &mut values_stack[..n]
-                    } else {
-                        values_heap.resize(n, 0);
-                        &mut values_heap
-                    };
+                    let values = super::append_constant_words(out, dwords);
                     if binding.user_data.is_some_and(|(at, _)| at == index) {
                         let mut rp_stack = [(0u64, None); 16];
                         let mut rp_len = 0usize;
@@ -961,8 +953,11 @@ impl Recording {
                                 None => self.user_value(compute, u.slot, u.root, u.dword),
                             };
                             if let Some(v) = values.get_mut(u.index as usize) {
-                                let Some(val) = value else { return false };
-                                *v = val;
+                                let Some(val) = value else {
+                                    out.truncate(base);
+                                    return false;
+                                };
+                                *v = val.to_le_bytes();
                                 if let Some(address) = root_addr {
                                     let byte = base + u.index as usize * 4;
                                     if u.dword == gdk_shader::emit::ROOT_VIEW_OFFSET {
@@ -983,9 +978,6 @@ impl Recording {
                             }
                         }
                     }
-                    // SAFETY: `values` is a contiguous slice of `u32` on little-endian x86_64.
-                    let raw = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
-                    out.extend_from_slice(raw);
                 }
                 _ => {
                     let title_slot = binding

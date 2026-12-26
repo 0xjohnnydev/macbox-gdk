@@ -965,8 +965,9 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
-        // Full with reads held for a Submit the title cannot make while it
-        // waits here: they go now, page lists as they are.
+        // A forced submit can complete statuses synchronously. In that case
+        // there may be no read left to wake a waiter. Check capacity again
+        // after submitting, and wait only if the queue is still full.
         if !lane.held.is_empty() {
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
@@ -983,8 +984,10 @@ fn queue(this: QueueRef, command: Command) {
             }
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
+        } else {
+            // Only work already in flight can release a slot here.
+            lanes = scheduler.wait_finished(lanes);
         }
-        lanes = scheduler.wait_finished(lanes);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1621,6 +1624,43 @@ mod tests {
         assert!(auto_submits(true, 0));
         assert!(auto_submits(true, 2));
         assert!(!auto_submits(true, AUTO_SUBMIT_DISABLED));
+    }
+
+    #[test]
+    fn a_full_queue_of_statuses_does_not_wait_for_a_nonexistent_read() {
+        let queue = new_queue(0);
+        let array = status_array(2);
+        // SAFETY: this test owns both COM objects until the thread joins.
+        let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+        {
+            let mut lanes = scheduler().unwrap().lock();
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.capacity = 2; // one usable entry
+            lane.auto_submit = false;
+        }
+        enqueue_status(queue, array, 0);
+        assert_eq!(result(array, 0), E_PENDING);
+
+        // A broken implementation would sleep on the scheduler indefinitely.
+        // Close just this test queue on timeout so the thread can still exit.
+        let (sent, received) = std::sync::mpsc::channel();
+        let (q, a) = (queue as usize, array as usize);
+        let worker = std::thread::spawn(move || {
+            enqueue_status(q as *mut c_void, a as *mut c_void, 1);
+            let _ = sent.send(());
+        });
+        let progressed = received.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        if !progressed {
+            close_lane(id);
+        }
+        worker.join().unwrap();
+        assert!(progressed, "synchronous status completion already freed the slot");
+        assert_eq!(result(array, 0), S_OK);
+        assert_eq!(result(array, 1), E_PENDING);
+        void(queue, 0x30);
+        assert_eq!(result(array, 1), S_OK);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
     }
 
     #[test]

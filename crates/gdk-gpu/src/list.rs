@@ -2343,6 +2343,16 @@ fn metal_lists() -> bool {
 #[cfg(windows)]
 pub(crate) mod metal;
 
+/// Reserve a zeroed block in the final argument buffer. Byte arrays
+/// require no alignment, even when a previous argument has an odd size.
+#[cfg(any(windows, test))]
+#[inline]
+fn append_constant_words(out: &mut Vec<u8>, count: u32) -> &mut [[u8; 4]] {
+    let start = out.len();
+    out.resize(start + count as usize * 4, 0);
+    out[start..].as_chunks_mut::<4>().0
+}
+
 #[cfg(all(test, windows))]
 pub(crate) fn has_newer_table(list: This) -> bool {
     // SAFETY: one of our lists; its first field is the table. The device
@@ -2362,6 +2372,42 @@ mod tests {
     use tracing::{Event, Metadata, Subscriber, span};
 
     struct PipelineBinds(Arc<AtomicUsize>);
+
+    #[test]
+    fn constant_words_preserve_prefix_padding_and_little_endian_order() {
+        let mut bytes = vec![0x75; 1024];
+        for count in [0_u32, 1, 3, 63, 64, 65, 257] {
+            bytes.clear();
+            bytes.extend_from_slice(&[11, 12, 13]);
+            let words = append_constant_words(&mut bytes, count);
+            assert_eq!(words.len(), count as usize);
+            assert!(words.iter().all(|word| *word == [0; 4]));
+            if let Some(last) = words.last_mut() {
+                *last = 0x1234_abcd_u32.to_le_bytes();
+            }
+            let mut expected = vec![11, 12, 13];
+            expected.resize(3 + 4 * count.saturating_sub(1) as usize, 0);
+            if count > 0 {
+                expected.extend_from_slice(&[0xcd, 0xab, 0x34, 0x12]);
+            }
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
+    fn consecutive_constant_blocks_leave_fixup_offsets_relative_to_the_full_buffer() {
+        let mut bytes = Vec::new();
+        append_constant_words(&mut bytes, 2)[1] = 17_u32.to_le_bytes();
+        let base = bytes.len();
+        let second = append_constant_words(&mut bytes, 3);
+        assert!(second.get_mut(3).is_none());
+        second[1] = 23_u32.to_le_bytes();
+        let fixup = base + 4;
+        bytes[fixup..fixup + 4].copy_from_slice(&42_u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &17_u32.to_le_bytes());
+        assert_eq!(&bytes[12..16], &42_u32.to_le_bytes());
+        assert_eq!(&bytes[16..], &[0; 4]);
+    }
 
     impl Subscriber for PipelineBinds {
         fn enabled(&self, metadata: &Metadata<'_>) -> bool {

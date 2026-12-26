@@ -21,6 +21,8 @@ pub mod fidelityfx;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
+#[cfg(any(windows, test))]
+mod memory_extent;
 #[cfg(windows)]
 pub mod lifecycle;
 #[cfg(windows)]

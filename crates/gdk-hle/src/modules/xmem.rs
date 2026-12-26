@@ -912,7 +912,7 @@ pub(crate) fn unknown_pages(pages: &[usize]) -> usize {
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
-    if pages.is_null() {
+    if pages.is_null() || super::memory_extent::bytes(pages as usize, n, size_of::<usize>()).is_none() {
         return 0;
     }
     let mut physical = physical();
@@ -1103,6 +1103,18 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    if n == 0 {
+        return address;
+    }
+    // Validate the entire range before consulting or retiring existing views.
+    let Some(bytes) = super::memory_extent::bytes(base, n, PAGE) else {
+        return std::ptr::null_mut();
+    };
+    if address.is_null()
+        || (!pages.is_null() && super::memory_extent::bytes(pages as usize, n, size_of::<usize>()).is_none())
+    {
+        return std::ptr::null_mut();
+    }
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
     let mut physical = loop {
@@ -1154,7 +1166,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         let to = |k: usize| physical.pages.get(&pages[k]).map(|s| s.key(0));
         gdk_gpu::physical_tally_call(&physical.views, Slice::key, base, n, to)
     });
-    let direct_overwrite = if !pages.is_null() && in_direct_reservation(base, n * PAGE) {
+    let direct_overwrite = if !pages.is_null() && in_direct_reservation(base, bytes) {
         // SAFETY: the title passes `n` page numbers (`pages` was just checked non-null).
         unsafe { std::slice::from_raw_parts(pages, n) }
             .iter()
@@ -1162,7 +1174,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     } else {
         false
     };
-    unmap(&mut physical, base, n * PAGE, !direct_overwrite, !direct_overwrite);
+    unmap(&mut physical, base, bytes, !direct_overwrite, !direct_overwrite);
     if pages.is_null() {
         if let Some(tally) = tally {
             gdk_gpu::physical_pages_changed(tally);
@@ -1179,7 +1191,7 @@ pub extern "system" fn XMemMapPhysicalPages(
             if direct_overwrite {
                 // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
                 unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
-                gdk_gpu::title_memory_remapped(base, n * PAGE);
+                gdk_gpu::title_memory_remapped(base, bytes);
                 if let Some(aliased) = batched_aliased.as_deref()
                     && !aliased.is_empty()
                 {
@@ -1208,7 +1220,7 @@ pub extern "system" fn XMemMapPhysicalPages(
             if direct_overwrite {
                 // SAFETY: caller owns direct reservation `[base + i*PAGE, base + n*PAGE)`.
                 unsafe { gdk_gpu::metal_detach_view(base + i * PAGE, (n - i) * PAGE) };
-                gdk_gpu::title_memory_remapped(base, n * PAGE);
+                gdk_gpu::title_memory_remapped(base, bytes);
                 if let Some(aliased) = batched_aliased.as_deref()
                     && !aliased.is_empty()
                 {
@@ -1220,7 +1232,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         i += run;
     }
     if let Some(aliased) = batched_aliased {
-        gdk_gpu::title_memory_remapped(base, n * PAGE);
+        gdk_gpu::title_memory_remapped(base, bytes);
         if !aliased.is_empty() {
             gdk_gpu::title_memory_aliased_many(&aliased);
         }
@@ -1238,7 +1250,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
-    if addresses.is_null() {
+    if addresses.is_null()
+        || super::memory_extent::bytes(addresses as usize, n, size_of::<*mut c_void>()).is_none()
+        || (!pages.is_null() && super::memory_extent::bytes(pages as usize, n, size_of::<usize>()).is_none())
+    {
         return 0;
     }
     for i in 0..n {
@@ -1266,6 +1281,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    if to.checked_add(len).is_none() || from.checked_add(len).is_none() {
+        return false;
+    }
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
@@ -2815,6 +2833,13 @@ mod tests {
             assert!(map_alias(at as u64, a as u64, 0));
             assert!(map_alias(at as u64, 0, 0));
         }
+
+        // Neither the page count nor the exclusive end may wrap. The
+        // assertions below check that the live mapping and data survived.
+        let impossible = usize::MAX / PAGE + 1;
+        assert!(XMemMapPhysicalPages(a, impossible, std::ptr::null()).is_null());
+        assert!(!map_alias(a as u64, u64::MAX, PAGE as u64));
+        assert!(!map_alias(u64::MAX, 0, PAGE as u64));
 
         // The view is still the one view it was.
         let view = physical().views.get(&(a as usize)).map(|v| v.0);

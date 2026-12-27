@@ -79,8 +79,9 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 256;
+/// Readings kept per device for next/previous lookups (1024 prevents
+/// `REFERENCE_TOO_OLD` input stalls across ~8 s shader-compile or streaming hitches).
+const HISTORY: usize = 1024;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
@@ -793,12 +794,22 @@ fn relative(
         return fail(out, E_INVALIDARG);
     }
     let state = hub.state();
-    if state.slots[index]
-        .history
-        .front()
-        .is_none_or(|oldest| reference.sequence < oldest.sequence)
-    {
-        return fail(out, REFERENCE_TOO_OLD);
+    match state.slots[index].history.front() {
+        None => return fail(out, REFERENCE_TOO_OLD),
+        Some(oldest) if reference.sequence < oldest.sequence => {
+            if forward {
+                static CAUGHT_UP: std::sync::Once = std::sync::Once::new();
+                CAUGHT_UP.call_once(|| {
+                    tracing::info!(
+                        device = index,
+                        "gameinput: caught up from stale reading reference (avoided input freeze)"
+                    );
+                });
+            } else {
+                return fail(out, REFERENCE_TOO_OLD);
+            }
+        }
+        Some(_) => {}
     }
     // On one device this order is its sequence order.
     let at = (reference.timestamp, index, reference.sequence);
